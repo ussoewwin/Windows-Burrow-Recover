@@ -844,6 +844,18 @@ impl App {
                         &[Arg::from(f.path.as_str()), Arg::from(f.size)],
                     ));
                 }
+                if f.alt_reads > 0 {
+                    let ap = f.alt_path.clone().unwrap_or_default();
+                    self.log(tf(
+                        lang,
+                        "LogAltRead",
+                        &[
+                            Arg::from(f.path.as_str()),
+                            Arg::from(ap.as_str()),
+                            Arg::from(f.alt_reads),
+                        ],
+                    ));
+                }
             }
         }
         if rep.files.len() > 40 {

@@ -28,6 +28,10 @@ pub struct RecoveredFile {
     pub clusters_data: u64,
     pub clusters_ff: u64,
     pub clusters_zero: u64,
+    /// Number of chunks where an alternate read path returned more data.
+    pub alt_reads: u64,
+    /// Name of the last alternate path that improved a read.
+    pub alt_path: Option<String>,
 }
 
 impl RecoveredFile {
@@ -176,6 +180,8 @@ pub fn recover_entries(
                     clusters_data: 0,
                     clusters_ff: 0,
                     clusters_zero: 0,
+                    alt_reads: 0,
+                    alt_path: None,
                 }),
                 Err(err) => report
                     .errors
@@ -201,6 +207,8 @@ pub fn recover_entries(
             let mut clusters_data = 0u64;
             let mut clusters_ff = 0u64;
             let mut clusters_zero = 0u64;
+            let mut alt_reads = 0u64;
+            let mut alt_path: Option<String> = None;
 
             'outer: for run in &e.runs {
                 let mut done_c: u64 = 0;
@@ -218,6 +226,10 @@ pub fn recover_entries(
                             .ok_or_else(|| "オフセットが範囲外です".to_string())?;
                         vol.read_exact_at(off, &mut buf)
                             .map_err(|err| format!("読み取りエラー: {}", err))?;
+                        if let Some(name) = vol.try_alternates(off, &mut buf, cs as usize) {
+                            alt_reads += 1;
+                            alt_path = Some(name);
+                        }
                     }
                     let valid_clusters = if remaining < bytes {
                         (remaining + cs - 1) / cs
@@ -256,6 +268,8 @@ pub fn recover_entries(
                 clusters_data,
                 clusters_ff,
                 clusters_zero,
+                alt_reads,
+                alt_path,
             })
         })();
 

@@ -39,6 +39,11 @@ fn run_probe(args: &[String]) -> i32 {
         vol,
         env!("CARGO_PKG_VERSION")
     ));
+    if let Ok((v, _b)) = scan::open_and_boot(&vol) {
+        let names = v.alt_readers();
+        let tests = v.alt_self_test();
+        say(format!("alt_readers={:?} self_test={:?}", names, tests));
+    }
     let cancel = AtomicBool::new(false);
     let opts = ScanOptions {
         check_bitmap: true,

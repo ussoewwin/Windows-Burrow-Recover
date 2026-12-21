@@ -14,6 +14,7 @@
 
 - **Single native executable**: Built with Rust + `eframe` / `egui` (OpenGL glow). No .NET runtime, Python, or external DLLs. A `requireAdministrator` manifest requests elevation at launch so raw volume access works immediately (a fallback "restart as administrator" button is also present).
 - **TRIM-aware raw volume reads**: Every cluster of a deleted file is read from the raw volume (`\\.\D:`) regardless of the `$Bitmap` state — free, partly reused, or TRIM-affected. Nothing is skipped because the volume reports the space as unused.
+- **Multi-path raw readers**: Besides the buffered volume handle, `DataRecover` opens an unbuffered `FILE_FLAG_NO_BUFFERING` handle and a `\\.\\PhysicalDriveN` handle mapped through `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`. Any region that comes back fully erased (0x00 / 0xFF) is re-read through every alternate path and the path returning the most data clusters is kept; the log reports when an alternate path improved a read.
 - **NTFS $MFT recovery** (`src/ntfs.rs`, `src/scan.rs`, `src/recover.rs`):
   - Reads the boot sector and walks the fragmented `$MFT` runlist itself (64-bit offsets, sector-aligned raw reads).
   - Parses `FILE` records with the update-sequence-array fixup, `$FILE_NAME` (Win32 / DOS namespace selection), unnamed `$DATA` (resident and non-resident), and `$ATTRIBUTE_LIST` extension records (runlists split across extension records are merged by start VCN).

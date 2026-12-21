@@ -1,11 +1,38 @@
-//! Raw volume / image file access.
+//! Raw volume / image file access with multi-path fallback readers.
 //!
 //! Windows requires reads from a raw volume device (`\\.\D:`) to be aligned to
 //! the sector size. `Volume::read_at` hides that by doing aligned reads
 //! internally and returning the requested slice.
+//!
+//! For raw volumes (`Volume::enable_alternates`) additional read paths are
+//! opened:
+//!   - `direct`: the same volume opened with FILE_FLAG_NO_BUFFERING (bypasses
+//!     the file-system cache)
+//!   - `physicalN`: `\\.\PhysicalDriveN` at the disk extent offset of the
+//!     volume (bypasses the volume device layer)
+//!
+//! `try_alternates` re-reads a region that came back fully erased (0x00 /
+//! 0xFF) through those alternate paths and keeps whichever path returns the
+//! most data clusters.
 
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
+
+use windows_sys::Win32::Storage::FileSystem::IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS;
+use windows_sys::Win32::System::IO::DeviceIoControl;
+
+const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+
+struct AltReader {
+    name: String,
+    file: File,
+    /// Physical byte offset of the volume start on this backend.
+    base: u64,
+    /// Alignment required by this backend for offset and length.
+    align: u64,
+}
 
 pub struct Volume {
     file: File,
@@ -13,6 +40,119 @@ pub struct Volume {
     pub raw: bool,
     pub align: u64,
     pub size: u64,
+    alt: Vec<AltReader>,
+}
+
+/// Read `buf.len()` bytes from `file` at `base + offset`, aligning the device
+/// request to `align` and using an aligned bounce buffer (required for
+/// FILE_FLAG_NO_BUFFERING and raw disk handles).
+fn read_aligned_raw(
+    file: &File,
+    base: u64,
+    align: u64,
+    size_limit: u64,
+    offset: u64,
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    let align = align.max(512);
+    let len = buf.len() as u64;
+    let start = offset - (offset % align);
+    let end = offset.saturating_add(len);
+    let mut end_aligned = ((end + align - 1) / align) * align;
+    if size_limit > 0 {
+        if start >= size_limit {
+            return Ok(0);
+        }
+        let size_aligned = ((size_limit + align - 1) / align) * align;
+        if end_aligned > size_aligned {
+            end_aligned = size_aligned;
+        }
+    }
+    let want = (end_aligned - start) as usize;
+    // Aligned bounce buffer: over-allocate and align the slice to 4096.
+    let mut backing = vec![0u8; want + 4096];
+    let p = backing.as_ptr() as usize;
+    let mis = p % 4096;
+    let off = if mis == 0 { 0 } else { 4096 - mis };
+    let tmp = &mut backing[off..off + want];
+    let mut f = file;
+    f.seek(SeekFrom::Start(base.saturating_add(start)))?;
+    let mut got = 0usize;
+    while got < want {
+        match f.read(&mut tmp[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let skip = (offset - start) as usize;
+    if skip >= got {
+        return Ok(0);
+    }
+    let n = (got - skip).min(buf.len());
+    buf[..n].copy_from_slice(&tmp[skip..skip + n]);
+    Ok(n)
+}
+
+/// Ask the volume for its disk extents. Only single-extent volumes are used
+/// (typical NTFS volumes / partitions).
+fn volume_disk_extent(file: &File) -> Option<(u32, u64)> {
+    let mut raw = [0u64; 32];
+    let ptr = raw.as_mut_ptr() as *mut u8;
+    let buf = unsafe { std::slice::from_raw_parts_mut(ptr, 8 + 24 * 8) };
+    let mut returned: u32 = 0;
+    let handle = file.as_raw_handle();
+    let ok = unsafe {
+        DeviceIoControl(
+            handle as _,
+            IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+            std::ptr::null(),
+            0,
+            ptr as *mut core::ffi::c_void,
+            buf.len() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || returned < 32 {
+        return None;
+    }
+    let count = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if count != 1 {
+        return None;
+    }
+    let disk = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+    let start = u64::from_le_bytes(buf[16..24].try_into().ok()?);
+    Some((disk, start))
+}
+
+fn count_data_clusters(buf: &[u8], cs: usize) -> usize {
+    let cs = cs.max(1);
+    let mut data = 0usize;
+    let mut off = 0usize;
+    while off + cs <= buf.len() {
+        let blk = &buf[off..off + cs];
+        let mut is_ff = true;
+        let mut is_zero = true;
+        for &b in blk {
+            if b != 0xFF {
+                is_ff = false;
+            }
+            if b != 0 {
+                is_zero = false;
+            }
+            if !is_ff && !is_zero {
+                data += 1;
+                break;
+            }
+        }
+        off += cs;
+    }
+    data
 }
 
 impl Volume {
@@ -43,7 +183,74 @@ impl Volume {
             raw,
             align: 512,
             size,
+            alt: Vec::new(),
         })
+    }
+
+    /// Open the alternate raw read paths (direct unbuffered + physical drive).
+    /// Called after the boot sector supplied the sector size and volume size.
+    pub fn enable_alternates(&mut self) {
+        if !self.raw || !self.alt.is_empty() {
+            return;
+        }
+        let align = self.align.max(512);
+        // 1) Direct (unbuffered) handle on the same volume device.
+        if let Ok(f) = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_NO_BUFFERING)
+            .open(&self.path)
+        {
+            self.alt.push(AltReader {
+                name: "direct".to_string(),
+                file: f,
+                base: 0,
+                align,
+            });
+        }
+        // 2) Physical drive at the volume's disk extent offset.
+        if let Some((disk, start)) = volume_disk_extent(&self.file) {
+            let p = format!(r"\\.\PhysicalDrive{}", disk);
+            if let Ok(pf) = OpenOptions::new().read(true).open(&p) {
+                let align_phys = if start % 4096 == 0 { 4096 } else { align };
+                self.alt.push(AltReader {
+                    name: format!("physical{}", disk),
+                    file: pf,
+                    base: start,
+                    align: align_phys,
+                });
+            }
+        }
+    }
+
+    pub fn alt_readers(&self) -> Vec<String> {
+        self.alt.iter().map(|a| a.name.clone()).collect()
+    }
+
+    /// Read via an alternate path (0 = first alternate). Used for testing.
+    pub fn read_alt(&self, idx: usize, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        let Some(a) = self.alt.get(idx) else {
+            return Err(std::io::Error::new(ErrorKind::NotFound, "no alt reader"));
+        };
+        read_aligned_raw(&a.file, a.base, a.align, self.size, offset, buf)
+    }
+
+    /// Self-test each alternate reader against the primary read of offset 0.
+    pub fn alt_self_test(&self) -> Vec<(String, bool)> {
+        let mut primary = vec![0u8; 512];
+        let p_ok = self
+            .read_at(0, &mut primary)
+            .map(|n| n == 512)
+            .unwrap_or(false);
+        self.alt
+            .iter()
+            .map(|a| {
+                let mut tmp = vec![0u8; 512];
+                let ok = read_aligned_raw(&a.file, a.base, a.align, self.size, 0, &mut tmp)
+                    .map(|n| n == 512 && (!p_ok || tmp == primary))
+                    .unwrap_or(false);
+                (a.name.clone(), ok)
+            })
+            .collect()
     }
 
     pub fn set_alignment(&mut self, bytes_per_sector: u64) {
@@ -69,48 +276,51 @@ impl Volume {
                 match f.read(&mut buf[total..]) {
                     Ok(0) => break,
                     Ok(n) => total += n,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                     Err(e) => return Err(e),
                 }
             }
             return Ok(total);
         }
+        read_aligned_raw(&self.file, 0, self.align, self.size, offset, buf)
+    }
 
-        // Raw device: align both offset and length to `align`.
-        let align = self.align.max(512);
-        let len = buf.len() as u64;
-        let start = offset - (offset % align);
-        let end = offset.saturating_add(len);
-        let mut end_aligned = ((end + align - 1) / align) * align;
-        if self.size > 0 {
-            if start >= self.size {
-                return Ok(0);
-            }
-            let size_aligned = ((self.size + align - 1) / align) * align;
-            if end_aligned > size_aligned {
-                end_aligned = size_aligned;
+    /// Re-read `buf` through every alternate path and keep the result with the
+    /// most data clusters. Returns the name of the alternate that improved the
+    /// data when one was found.
+    pub fn try_alternates(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        cluster_size: usize,
+    ) -> Option<String> {
+        if self.alt.is_empty() || buf.is_empty() {
+            return None;
+        }
+        let cs = cluster_size.max(1);
+        let cur = count_data_clusters(buf, cs);
+        let max_clusters = buf.len() / cs;
+        if cur >= max_clusters {
+            return None;
+        }
+        let mut best_name: Option<String> = None;
+        let mut best_score = cur;
+        for a in &self.alt {
+            let mut tmp = vec![0u8; buf.len()];
+            if let Ok(got) =
+                read_aligned_raw(&a.file, a.base, a.align, self.size, offset, &mut tmp)
+            {
+                if got == buf.len() {
+                    let sc = count_data_clusters(&tmp, cs);
+                    if sc > best_score {
+                        best_score = sc;
+                        buf.copy_from_slice(&tmp);
+                        best_name = Some(a.name.clone());
+                    }
+                }
             }
         }
-        let want = (end_aligned - start) as usize;
-        let mut tmp = vec![0u8; want];
-        let mut f = &self.file;
-        f.seek(SeekFrom::Start(start))?;
-        let mut got = 0usize;
-        while got < want {
-            match f.read(&mut tmp[got..]) {
-                Ok(0) => break,
-                Ok(n) => got += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        let skip = (offset - start) as usize;
-        if skip >= got {
-            return Ok(0);
-        }
-        let n = (got - skip).min(buf.len());
-        buf[..n].copy_from_slice(&tmp[skip..skip + n]);
-        Ok(n)
+        best_name
     }
 
     /// Read exactly `buf.len()` bytes, looping over partial reads.

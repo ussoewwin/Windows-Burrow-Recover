@@ -106,6 +106,7 @@ pub fn open_and_boot(path: &str) -> Result<(Volume, BootInfo), String> {
     let boot = ntfs::parse_boot(&buf[..n])?;
     vol.set_alignment(boot.bytes_per_sector as u64);
     vol.set_size(boot.volume_size);
+    vol.enable_alternates();
     Ok((vol, boot))
 }
 

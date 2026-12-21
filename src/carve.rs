@@ -391,6 +391,7 @@ pub fn recover_hits(
                 let n = chunk.min(remaining) as usize;
                 let mut buf = vec![0u8; n];
                 vol.read_exact_at(off, &mut buf)?;
+                let _ = vol.try_alternates(off, &mut buf, 4096);
                 f.write_all(&buf)
                     .map_err(|e| format!("書き込みエラー: {}", e))?;
                 off += n as u64;
@@ -409,6 +410,8 @@ pub fn recover_hits(
                 clusters_data: 0,
                 clusters_ff: 0,
                 clusters_zero: 0,
+                alt_reads: 0,
+                alt_path: None,
             }),
             Err(err) => {
                 if err == CANCELLED {
