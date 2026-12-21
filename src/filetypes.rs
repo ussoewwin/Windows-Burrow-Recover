@@ -81,10 +81,10 @@ pub fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
         digits.push_str(t);
     }
     if digits.is_empty() {
-        return Err("空の 16 進列です".to_string());
+        return Err(crate::i18n::tr("ErrHexEmpty").to_string());
     }
     if digits.len() % 2 != 0 {
-        return Err("16 進数の桁数が奇数です".to_string());
+        return Err(crate::i18n::tr("ErrHexOdd").to_string());
     }
     let bytes = digits.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len() / 2);
@@ -92,10 +92,10 @@ pub fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
     while i + 1 < bytes.len() {
         let h = (bytes[i] as char)
             .to_digit(16)
-            .ok_or_else(|| format!("16 進数ではない文字: '{}'", bytes[i] as char))?;
+            .ok_or_else(|| crate::i18n::trf("ErrHexChar", &[crate::i18n::Arg::from((bytes[i] as char).to_string())]))?;
         let l = (bytes[i + 1] as char)
             .to_digit(16)
-            .ok_or_else(|| format!("16 進数ではない文字: '{}'", bytes[i + 1] as char))?;
+            .ok_or_else(|| crate::i18n::trf("ErrHexChar", &[crate::i18n::Arg::from((bytes[i + 1] as char).to_string())]))?;
         out.push(((h << 4) | l) as u8);
         i += 2;
     }
@@ -127,12 +127,12 @@ pub fn parse_custom_types(text: &str) -> (Vec<CustomType>, Vec<String>) {
         let lineno = i + 1;
         let parts: Vec<&str> = line.split('|').collect();
         if parts.len() < 3 {
-            errs.push(format!("行 {}: 書式は ext|署名|終端|説明 です", lineno));
+            errs.push(crate::i18n::trf("ErrFtFormat", &[crate::i18n::Arg::from(lineno)]));
             continue;
         }
         let ext = clean_ext(parts[0]);
         if ext.is_empty() {
-            errs.push(format!("行 {}: 拡張子が不正です", lineno));
+            errs.push(crate::i18n::trf("ErrFtExt", &[crate::i18n::Arg::from(lineno)]));
             continue;
         }
         let sig_field = parts[1].trim();
@@ -143,7 +143,10 @@ pub fn parse_custom_types(text: &str) -> (Vec<CustomType>, Vec<String>) {
         let sig = match parse_hex(sig_hex) {
             Ok(v) => v,
             Err(e) => {
-                errs.push(format!("行 {}: 署名: {}", lineno, e));
+                errs.push(crate::i18n::trf(
+                    "ErrFtSig",
+                    &[crate::i18n::Arg::from(lineno), crate::i18n::Arg::from(e)],
+                ));
                 continue;
             }
         };
@@ -158,7 +161,10 @@ pub fn parse_custom_types(text: &str) -> (Vec<CustomType>, Vec<String>) {
                 match parsed {
                     Ok(v) => v,
                     Err(_) => {
-                        errs.push(format!("行 {}: オフセットが不正です: {}", lineno, s));
+                        errs.push(crate::i18n::trf(
+                            "ErrFtOffset",
+                            &[crate::i18n::Arg::from(lineno), crate::i18n::Arg::from(s)],
+                        ));
                         continue;
                     }
                 }
@@ -167,7 +173,10 @@ pub fn parse_custom_types(text: &str) -> (Vec<CustomType>, Vec<String>) {
         let end = match parse_hex(parts[2].trim()) {
             Ok(v) => v,
             Err(e) => {
-                errs.push(format!("行 {}: 終端: {}", lineno, e));
+                errs.push(crate::i18n::trf(
+                    "ErrFtEnd",
+                    &[crate::i18n::Arg::from(lineno), crate::i18n::Arg::from(e)],
+                ));
                 continue;
             }
         };
@@ -176,7 +185,10 @@ pub fn parse_custom_types(text: &str) -> (Vec<CustomType>, Vec<String>) {
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
         if out.iter().any(|c| c.id == ext) {
-            errs.push(format!("行 {}: 拡張子 {} は重複しています", lineno, ext));
+            errs.push(crate::i18n::trf(
+                "ErrFtDup",
+                &[crate::i18n::Arg::from(lineno), crate::i18n::Arg::from(ext.as_str())],
+            ));
             continue;
         }
         // Built-in kinds use these ids; do not shadow them.
@@ -184,9 +196,9 @@ pub fn parse_custom_types(text: &str) -> (Vec<CustomType>, Vec<String>) {
             ext.as_str(),
             "zip" | "png" | "jpg" | "pdf" | "7z" | "bmp" | "gif" | "riff" | "sqlite" | "mp4"
         ) {
-            errs.push(format!(
-                "行 {}: 拡張子 {} は組み込み形式と重複します",
-                lineno, ext
+            errs.push(crate::i18n::trf(
+                "ErrFtBuiltin",
+                &[crate::i18n::Arg::from(lineno), crate::i18n::Arg::from(ext.as_str())],
             ));
             continue;
         }

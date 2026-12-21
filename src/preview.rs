@@ -176,7 +176,8 @@ pub fn hex_row(offset: u64, bytes: &[u8]) -> (String, String, String) {
 
 /// Decode preview bytes as an image (PNG / JPEG / BMP / GIF) into RGBA.
 pub fn decode_image(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
-    let img = image::load_from_memory(bytes).map_err(|e| format!("画像として解釈できません: {}", e))?;
+    let img = image::load_from_memory(bytes)
+        .map_err(|e| crate::i18n::trf("ErrPreviewImage", &[crate::i18n::Arg::from(e.to_string())]))?;
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
     Ok((w as usize, h as usize, rgba.into_raw()))

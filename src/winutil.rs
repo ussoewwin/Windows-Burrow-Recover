@@ -162,10 +162,7 @@ pub fn relaunch_elevated() -> Result<(), String> {
     if ret as isize > 32 {
         Ok(())
     } else {
-        Err(format!(
-            "管理者権限への昇格に失敗しました (code {})",
-            ret as isize
-        ))
+        Err(crate::i18n::trf("ErrElevateFailed", &[crate::i18n::Arg::from(ret as i64)]))
     }
 }
 

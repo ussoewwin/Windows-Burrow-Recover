@@ -90,14 +90,14 @@ enum Msg {
     RecoverProg(RecoverProgress),
     RecoverDone(Result<RecoverReport, String>),
     CarveProg(carve::CarveProgress),
-    CarveDone(Result<carve::CarveResult, String>),
+    CarveDone(String, Result<carve::CarveResult, String>),
     CarveRecoverDone(Result<RecoverReport, String>),
     SalvageProg(SalvageProgress),
     SalvageDone(Result<salvage::SalvageResult, String>),
     ImageProg(image::ImageProgress),
     ImageDone(Result<(String, image::ImageReport), String>),
     PartProg(partition::PartitionProgress),
-    PartDone(Result<partition::PartitionScan, String>),
+    PartDone(String, Result<partition::PartitionScan, String>),
     PreviewDone(Result<PreviewLoaded, String>),
 }
 
@@ -176,6 +176,7 @@ pub struct App {
     carve_hits: Vec<CarveHit>,
     carve_checked: Vec<bool>,
     carve_scanned: u64,
+    carve_volume_path: String,
 
     // ---- live fragment salvage
     salvaging: bool,
@@ -213,6 +214,7 @@ pub struct App {
     part_total: u64,
     part_scanned: u64,
     part_selected: Option<usize>,
+    part_volume_path: String,
 
     log_lines: Vec<String>,
 }
@@ -506,6 +508,7 @@ impl App {
 
         let cfg = settings::load();
         let lang = cfg.get("Language").map(|s| lang_index(s)).unwrap_or(0);
+        crate::i18n::set_lang(lang);
         let is_admin = winutil::is_admin();
         let drives = winutil::enumerate_fixed_drives();
         let physical_drives = if is_admin {
@@ -618,6 +621,7 @@ impl App {
             carve_hits: Vec::new(),
             carve_checked: Vec::new(),
             carve_scanned: 0,
+            carve_volume_path: String::new(),
             salvaging: false,
             salvage_cancel: Arc::new(AtomicBool::new(false)),
             salvage_needle,
@@ -645,6 +649,7 @@ impl App {
             part_total: 0,
             part_scanned: 0,
             part_selected: None,
+            part_volume_path: String::new(),
             log_lines: Vec::new(),
         };
         app.status_text = t(app.lang, "FooterReady").to_string();
@@ -953,7 +958,7 @@ impl App {
                 let _ = tx2.send(Msg::CarveProg(p));
             };
             let res = carve::carve_volume(&path, free_only, max_size, &cancel, &progress);
-            let _ = tx.send(Msg::CarveDone(res));
+            let _ = tx.send(Msg::CarveDone(path, res));
         });
     }
 
@@ -986,7 +991,11 @@ impl App {
         self.prog_frac = 0.0;
         self.prog_text = t(self.lang, "ProgCarveRecoverStart").to_string();
         self.status_text = self.prog_text.clone();
-        let path = self.volume_path.clone();
+        let path = if !self.carve_volume_path.trim().is_empty() {
+            self.carve_volume_path.clone()
+        } else {
+            self.volume_path.clone()
+        };
         let cancel = self.recover_cancel.clone();
         let tx = self.tx.clone();
         let opts = RecoverOptions {
@@ -1017,6 +1026,10 @@ impl App {
         let needle = self.salvage_needle.trim().to_string();
         if needle.is_empty() {
             self.log(t(self.lang, "LogNeedleEmpty"));
+            return;
+        }
+        if self.volume_path.trim().is_empty() {
+            self.log(t(self.lang, "LogNoTarget"));
             return;
         }
         if self.out_dir.trim().is_empty() {
@@ -1172,6 +1185,10 @@ impl App {
             self.log(t(self.lang, "LogImageNoPath").to_string());
             return;
         }
+        if self.volume_path.trim().is_empty() {
+            self.log(t(self.lang, "LogNoTarget").to_string());
+            return;
+        }
         let path = self.volume_path.clone();
         self.imaging = true;
         self.image_cancel = Arc::new(AtomicBool::new(false));
@@ -1225,7 +1242,7 @@ impl App {
                 let _ = tx2.send(Msg::PartProg(p));
             };
             let res = partition::scan_partitions(&path, &cancel, &progress);
-            let _ = tx.send(Msg::PartDone(res));
+            let _ = tx.send(Msg::PartDone(path, res));
         });
     }
 
@@ -1569,11 +1586,12 @@ impl App {
                     0.0
                 };
             }
-            Msg::CarveDone(res) => {
+            Msg::CarveDone(req_path, res) => {
                 self.carving = false;
                 self.prog_frac = 0.0;
                 match res {
                     Ok(cr) => {
+                        self.carve_volume_path = req_path;
                         self.carve_scanned = cr.scanned_bytes;
                         self.log(tf(
                             lang,
@@ -1744,11 +1762,12 @@ impl App {
                 );
                 self.status_text = self.prog_text.clone();
             }
-            Msg::PartDone(res) => {
+            Msg::PartDone(req_path, res) => {
                 self.part_scanning = false;
                 self.prog_frac = 0.0;
                 match res {
                     Ok(ps) => {
+                        self.part_volume_path = req_path;
                         self.part_total = ps.total;
                         self.part_scanned = ps.total;
                         self.log(tf(
@@ -2879,7 +2898,12 @@ impl App {
                         byte_start: Some(h.start),
                         byte_len: h.size,
                     };
-                    self.spawn_preview(self.volume_path.clone(), fake);
+                    let pv_path = if !self.carve_volume_path.trim().is_empty() {
+                        self.carve_volume_path.clone()
+                    } else {
+                        self.volume_path.clone()
+                    };
+                    self.spawn_preview(pv_path, fake);
                 }
             });
     }
@@ -2983,9 +3007,12 @@ impl App {
 
         let target: Option<String> = self.part_selected.and_then(|i| {
             self.part_hits.get(i).map(|h| {
-                let base = crate::volume::split_range_syntax(self.volume_path.trim())
-                    .0
-                    .trim();
+                let src = if !self.part_volume_path.trim().is_empty() {
+                    self.part_volume_path.trim()
+                } else {
+                    self.volume_path.trim()
+                };
+                let base = crate::volume::split_range_syntax(src).0.trim();
                 if h.size > 0 {
                     format!("{}@0x{:X}+0x{:X}", base, h.offset, h.size)
                 } else {
@@ -3011,13 +3038,18 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for (i, h) in self.part_hits.iter().enumerate() {
+                    let src_label = if h.source == "SIG" {
+                        t(lang, "PartSourceSig")
+                    } else {
+                        h.source.as_str()
+                    };
                     let text = format!(
                         "#{:<3} {:#014X}  {:>10}  {:<7} [{}] {}",
                         i + 1,
                         h.offset,
                         fmt_size(h.size),
                         h.kind,
-                        h.source,
+                        src_label,
                         h.note
                     );
                     if ui
@@ -3176,6 +3208,7 @@ impl App {
                             }
                         });
                     if self.lang != old {
+                        crate::i18n::set_lang(self.lang);
                         changed = true;
                     }
                 });

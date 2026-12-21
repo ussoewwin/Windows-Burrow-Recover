@@ -16,7 +16,7 @@ use crate::ntfs::{
 };
 use crate::volume::{drive_prefix, Volume};
 
-pub const CANCELLED: &str = "中止されました";
+pub const CANCELLED: &str = "__CANCELLED__";
 
 #[derive(Clone, Debug)]
 pub struct MftEntry {
@@ -135,9 +135,9 @@ pub fn open_and_boot(path: &str) -> Result<(Volume, BootInfo), String> {
     let mut buf = vec![0u8; 4096];
     let n = vol
         .read_at(0, &mut buf)
-        .map_err(|e| format!("ブートセクタ読み取りエラー: {}", e))?;
+        .map_err(|e| crate::i18n::trf("ErrBootRead", &[crate::i18n::Arg::from(e.to_string())]))?;
     if n < 512 {
-        return Err("ブートセクタを読み取れません".to_string());
+        return Err(crate::i18n::tr("ErrBootShort").to_string());
     }
     let boot = ntfs::parse_boot(&buf[..n])?;
     vol.set_alignment(boot.bytes_per_sector as u64);
@@ -196,12 +196,12 @@ pub fn read_mft_runlist(vol: &Volume, boot: &BootInfo) -> Result<Vec<DataRun>, S
     let off = boot
         .mft_lcn
         .checked_mul(boot.cluster_size)
-        .ok_or_else(|| "MFT の位置が範囲外です".to_string())?;
+        .ok_or_else(|| crate::i18n::tr("ErrMftPosRange").to_string())?;
     let mut raw = vec![0u8; boot.mft_record_size as usize];
     vol.read_exact_at(off, &mut raw)?;
     let rec = apply_fixups(&raw, boot.bytes_per_sector as usize);
     let hdr = parse_record_header(&rec)
-        .ok_or_else(|| "$MFT レコード 0 が FILE レコードではありません".to_string())?;
+        .ok_or_else(|| crate::i18n::tr("ErrMftRec0").to_string())?;
     let attrs = iter_attributes(&rec, hdr.first_attr, hdr.used_size);
     let mut segs: Vec<DataSegment> = Vec::new();
     let mut attr_list_bytes: Option<Vec<u8>> = None;
@@ -255,7 +255,7 @@ pub fn read_mft_runlist(vol: &Volume, boot: &BootInfo) -> Result<Vec<DataRun>, S
     if !runs.is_empty() {
         return Ok(runs);
     }
-    Err("$MFT の $DATA ランリストを取得できません".to_string())
+    Err(crate::i18n::tr("ErrMftRunlist").to_string())
 }
 
 /// Read `buf.len()` bytes from a logical stream described by `runs`.
@@ -305,9 +305,9 @@ pub fn read_stream_range(
         }
     }
     if remaining > 0 {
-        return Err(format!(
-            "ストリーム範囲外です (offset={}, 残り {} バイト)",
-            offset, remaining
+        return Err(crate::i18n::trf(
+            "ErrStreamRange",
+            &[crate::i18n::Arg::from(offset), crate::i18n::Arg::from(remaining)],
         ));
     }
     Ok(())
@@ -321,7 +321,7 @@ pub fn read_mft_record_at(
 ) -> Result<Vec<u8>, String> {
     let off = record_no
         .checked_mul(boot.mft_record_size as u64)
-        .ok_or_else(|| "レコード番号が範囲外です".to_string())?;
+        .ok_or_else(|| crate::i18n::tr("ErrRecNoRange").to_string())?;
     let mut raw = vec![0u8; boot.mft_record_size as usize];
     read_stream_range(vol, boot, mft_runs, off, &mut raw)?;
     Ok(raw)
@@ -332,7 +332,7 @@ pub fn read_bitmap(vol: &Volume, boot: &BootInfo, mft_runs: &[DataRun]) -> Resul
     let raw = read_mft_record_at(vol, boot, mft_runs, 6)?;
     let rec = apply_fixups(&raw, boot.bytes_per_sector as usize);
     let hdr = parse_record_header(&rec)
-        .ok_or_else(|| "$Bitmap レコードが FILE レコードではありません".to_string())?;
+        .ok_or_else(|| crate::i18n::tr("ErrBitmapNotFile").to_string())?;
     let attrs = iter_attributes(&rec, hdr.first_attr, hdr.used_size);
     let mut segs: Vec<DataSegment> = Vec::new();
     let mut attr_list_bytes: Option<Vec<u8>> = None;
@@ -376,11 +376,11 @@ pub fn read_bitmap(vol: &Volume, boot: &BootInfo, mft_runs: &[DataRun]) -> Resul
         }
     }
     if segs.is_empty() {
-        return Err("$Bitmap に $DATA 属性がありません".to_string());
+        return Err(crate::i18n::tr("ErrBitmapNoData").to_string());
     }
     let (runs, size, _) = merge_data_segments(segs);
     if size > 2 * 1024 * 1024 * 1024u64 {
-        return Err("$Bitmap が大きすぎます".to_string());
+        return Err(crate::i18n::tr("ErrBitmapTooLarge").to_string());
     }
     let mut data = vec![0u8; size as usize];
     read_stream_range(vol, boot, &runs, 0, &mut data)?;
@@ -618,7 +618,7 @@ fn resolve_path(
                 cur = d.parent;
             }
             None => {
-                parts.push("<親不明>".to_string());
+                parts.push(crate::i18n::tr("UnknownParent").to_string());
                 break;
             }
         }
@@ -681,9 +681,9 @@ pub fn scan_volume(
                 let off = lcn
                     .checked_mul(boot.cluster_size)
                     .and_then(|v| v.checked_add(done))
-                    .ok_or_else(|| "$MFT の読み取り位置が範囲外です".to_string())?;
+                    .ok_or_else(|| crate::i18n::tr("ErrMftReadRange").to_string())?;
                 vol.read_exact_at(off, &mut buf)
-                    .map_err(|e| format!("$MFT 読み取りエラー: {}", e))?;
+                    .map_err(|e| crate::i18n::trf("ErrMftRead", &[crate::i18n::Arg::from(e)]))?;
             }
             done += n;
 

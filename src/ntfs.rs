@@ -22,25 +22,20 @@ pub struct BootInfo {
 
 pub fn parse_boot(b: &[u8]) -> Result<BootInfo, String> {
     if b.len() < 512 {
-        return Err("ブートセクタが短すぎます".to_string());
+        return Err(crate::i18n::tr("ErrBootShort").to_string());
     }
     if &b[3..11] != b"NTFS    " {
-        return Err(format!(
-            "NTFS ボリュームではありません (OEM ID: {:?})",
-            String::from_utf8_lossy(&b[3..11])
-        ));
+        let oem = format!("{:?}", String::from_utf8_lossy(&b[3..11]));
+        return Err(crate::i18n::trf("ErrNotNtfs", &[crate::i18n::Arg::from(oem)]));
     }
     let bytes_per_sector = u16::from_le_bytes([b[11], b[12]]) as u32;
     let sectors_per_cluster = b[13] as u32;
     if !(256..=65536).contains(&bytes_per_sector) || !bytes_per_sector.is_power_of_two() {
-        return Err(format!("不正な bytes_per_sector: {}", bytes_per_sector));
+        return Err(crate::i18n::trf("ErrBadBps", &[crate::i18n::Arg::from(bytes_per_sector)]));
     }
     if sectors_per_cluster == 0 || sectors_per_cluster > 256 || !sectors_per_cluster.is_power_of_two()
     {
-        return Err(format!(
-            "不正な sectors_per_cluster: {}",
-            sectors_per_cluster
-        ));
+        return Err(crate::i18n::trf("ErrBadSpc", &[crate::i18n::Arg::from(sectors_per_cluster)]));
     }
     let cluster_size = bytes_per_sector as u64 * sectors_per_cluster as u64;
     let total_sectors = u64::from_le_bytes(b[0x28..0x30].try_into().unwrap());
@@ -51,13 +46,10 @@ pub fn parse_boot(b: &[u8]) -> Result<BootInfo, String> {
     } else if c < 0 {
         1u64 << (-(c as i32) as u32)
     } else {
-        return Err("不正な MFT レコードサイズ (0)".to_string());
+        return Err(crate::i18n::trf("ErrBadMftRecSize", &[crate::i18n::Arg::from(0u32)]));
     };
     if mft_record_size < 256 || mft_record_size > (1 << 20) || !mft_record_size.is_power_of_two() {
-        return Err(format!(
-            "不正な MFT レコードサイズ: {}",
-            mft_record_size
-        ));
+        return Err(crate::i18n::trf("ErrBadMftRecSize", &[crate::i18n::Arg::from(mft_record_size)]));
     }
     let ic = b[0x44] as i8;
     let index_record_size: u64 = if ic > 0 {
@@ -462,7 +454,7 @@ pub fn decompress_lznt1(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Stri
         let is_compressed = (header & 0x8000) != 0;
         let chunk_end = pos.saturating_add(chunk_len);
         if chunk_end > src.len() {
-            return Err("LZNT1 チャンクがデータ末尾を超えています".to_string());
+            return Err(crate::i18n::tr("ErrLznt1Bounds").to_string());
         }
         if !is_compressed {
             let take = chunk_len.min(expected_len - out.len());
@@ -483,7 +475,7 @@ pub fn decompress_lznt1(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Stri
                     pos += 1;
                 } else {
                     if pos + 2 > chunk_end {
-                        return Err("LZNT1 トークンが途中で終了しています".to_string());
+                        return Err(crate::i18n::tr("ErrLznt1Token").to_string());
                     }
                     let token = u16::from_le_bytes([src[pos], src[pos + 1]]);
                     pos += 2;
@@ -502,7 +494,7 @@ pub fn decompress_lznt1(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Stri
                     let length = ((token & len_mask) as usize) + 3;
                     let disp = ((token >> len_bits) as usize) + 1;
                     if disp > out.len() - chunk_out_start {
-                        return Err("LZNT1 参照オフセットが範囲外です".to_string());
+                        return Err(crate::i18n::tr("ErrLznt1Offset").to_string());
                     }
                     for _ in 0..length {
                         if out.len() >= expected_len {

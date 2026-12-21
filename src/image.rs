@@ -59,16 +59,30 @@ pub fn create_image(
         None => (0, vol_size),
     };
     if total == 0 {
-        return Err("イメージ対象のサイズを取得できません".to_string());
+        return Err(crate::i18n::tr("ErrImageSize").to_string());
     }
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("出力先フォルダを作成できません: {} ({})", parent.display(), e))?;
+            std::fs::create_dir_all(parent).map_err(|e| {
+                crate::i18n::trf(
+                    "ErrOutDirCreate",
+                    &[
+                        crate::i18n::Arg::from(parent.display().to_string()),
+                        crate::i18n::Arg::from(e.to_string()),
+                    ],
+                )
+            })?;
         }
     }
-    let mut out = File::create(out_path)
-        .map_err(|e| format!("イメージファイルを作成できません: {} ({})", out_path.display(), e))?;
+    let mut out = File::create(out_path).map_err(|e| {
+        crate::i18n::trf(
+            "ErrImageCreate",
+            &[
+                crate::i18n::Arg::from(out_path.display().to_string()),
+                crate::i18n::Arg::from(e.to_string()),
+            ],
+        )
+    })?;
 
     let chunk = 4u64 * 1024 * 1024;
     let mut done = 0u64;
@@ -100,11 +114,12 @@ pub fn create_image(
             }
         }
         out.write_all(&buf)
-            .map_err(|e| format!("書き込みエラー: {}", e))?;
+            .map_err(|e| crate::i18n::trf("ErrWrite", &[crate::i18n::Arg::from(e.to_string())]))?;
         done += want as u64;
         progress(ImageProgress { done, total });
     }
-    out.flush().map_err(|e| format!("書き込みエラー: {}", e))?;
+    out.flush()
+        .map_err(|e| crate::i18n::trf("ErrWrite", &[crate::i18n::Arg::from(e.to_string())]))?;
     Ok(ImageReport {
         bytes: total,
         bad_chunks,

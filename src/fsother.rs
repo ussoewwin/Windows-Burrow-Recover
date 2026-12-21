@@ -200,12 +200,12 @@ fn parse_fat_bpb(vol: &Volume) -> Result<FatBpb, String> {
     let fat32_flag = fat16 == 0;
     let root_cluster = if fat32_flag { le32(&b, 44).unwrap_or(0) } else { 0 };
     if bps < 512 || !bps.is_power_of_two() || spc == 0 || !spc.is_power_of_two() {
-        return Err("FAT BPB が不正です".to_string());
+        return Err(crate::i18n::tr("ErrFatBpb").to_string());
     }
     let root_dir_sectors = ((root_ents * 32) + bps - 1) / bps;
     let first_data_sector = reserved + num_fats * fat_size_sectors + root_dir_sectors;
     if total_sectors <= first_data_sector {
-        return Err("FAT ボリュームサイズが不正です".to_string());
+        return Err(crate::i18n::tr("ErrFatSize").to_string());
     }
     let data_sectors = total_sectors - first_data_sector;
     let total_clusters = data_sectors / spc;
@@ -617,12 +617,12 @@ fn parse_exfat_bpb(vol: &Volume) -> Result<ExFatBpb, String> {
     let mut b = [0u8; 512];
     vol.read_exact_at(0, &mut b)?;
     if &b[3..11] != b"EXFAT   " {
-        return Err("exFAT ブートセクタではありません".to_string());
+        return Err(crate::i18n::tr("ErrNotExFat").to_string());
     }
     let bps_shift = b[108] as u32;
     let spc_shift = b[109] as u32;
     if !(9..=12).contains(&bps_shift) || spc_shift > 25 {
-        return Err("exFAT BPB が不正です".to_string());
+        return Err(crate::i18n::tr("ErrExFatBpb").to_string());
     }
     let bps = 1u64 << bps_shift;
     let spc = 1u64 << spc_shift;
@@ -1001,7 +1001,7 @@ fn parse_ext_sb(vol: &Volume) -> Result<ExtSb, String> {
     let mut sb = vec![0u8; 2048];
     vol.read_exact_at(1024, &mut sb)?;
     if le16(&sb, 0x38) != Some(0xEF53) {
-        return Err("Ext スーパーブロックではありません".to_string());
+        return Err(crate::i18n::tr("ErrNotExt").to_string());
     }
     let inodes_count = le32(&sb, 0).unwrap_or(0) as u64;
     let lo = le32(&sb, 4).unwrap_or(0) as u64;
@@ -1025,7 +1025,7 @@ fn parse_ext_sb(vol: &Volume) -> Result<ExtSb, String> {
     let hi = le32(&sb, 0x150).unwrap_or(0) as u64;
     let blocks_count = lo | (hi << 32);
     if log > 6 || blocks_per_group == 0 || inodes_per_group == 0 {
-        return Err("Ext スーパーブロックが不正です".to_string());
+        return Err(crate::i18n::tr("ErrExtSb").to_string());
     }
     let block_size = 1024u64 << log;
     let gdt_offset = (first_data_block + 1) * block_size;
@@ -1702,6 +1702,6 @@ pub fn scan_other(
         FsKind::Hfs | FsKind::Apfs | FsKind::Ufs | FsKind::Refs => {
             scan_raw(vol, fs, cancel, progress)
         }
-        FsKind::Ntfs => Err("NTFS は NTFS エンジンで処理します".to_string()),
+        FsKind::Ntfs => Err(crate::i18n::tr("ErrNtfsWrongEngine").to_string()),
     }
 }

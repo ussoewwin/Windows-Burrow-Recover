@@ -76,7 +76,7 @@ fn check_candidates(buf: &[u8], abs_start: u64, hits: &mut Vec<PartitionHit>, to
             offset: fs_start_abs,
             size,
             kind: kind.to_string(),
-            source: "署名".to_string(),
+            source: "SIG".to_string(),
             note,
         });
     };
@@ -335,7 +335,7 @@ pub fn scan_partitions(
         }
     }
     if total == 0 {
-        return Err("対象のサイズを取得できません".to_string());
+        return Err(crate::i18n::tr("ErrPartSize").to_string());
     }
 
     let mut hits: Vec<PartitionHit> = Vec::new();

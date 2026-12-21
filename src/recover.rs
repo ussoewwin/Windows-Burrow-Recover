@@ -456,11 +456,12 @@ fn recover_byte_range(
             }
         }
         f.write_all(&buf)
-            .map_err(|err| format!("書き込みエラー: {}", err))?;
+            .map_err(|err| crate::i18n::trf("ErrWrite", &[crate::i18n::Arg::from(err.to_string())]))?;
         remaining -= n as u64;
         pos += n as u64;
     }
-    f.flush().map_err(|err| format!("書き込みエラー: {}", err))?;
+    f.flush()
+        .map_err(|err| crate::i18n::trf("ErrWrite", &[crate::i18n::Arg::from(err.to_string())]))?;
     Ok(RecoveredFile {
         name: base_name.to_string(),
         path: dest.to_string_lossy().to_string(),
@@ -487,10 +488,12 @@ pub fn recover_entries(
     progress: &dyn Fn(RecoverProgress),
 ) -> Result<RecoverReport, String> {
     std::fs::create_dir_all(out_dir).map_err(|e| {
-        format!(
-            "出力先フォルダを作成できません: {} ({})",
-            out_dir.display(),
-            e
+        crate::i18n::trf(
+            "ErrOutDirCreate",
+            &[
+                crate::i18n::Arg::from(out_dir.display().to_string()),
+                crate::i18n::Arg::from(e.to_string()),
+            ],
         )
     })?;
     let (vol, fs) = crate::fsdetect::open_any(volume_path)?;
@@ -603,8 +606,7 @@ pub fn recover_entries(
         if e.runs.is_empty() && e.size > 0 {
             report.errors.push((
                 e.name.clone(),
-                "データランがありません（MFT レコードが上書きされた可能性があります）"
-                    .to_string(),
+                crate::i18n::tr("ErrNoDataRuns").to_string(),
             ));
             continue;
         }
@@ -638,7 +640,7 @@ pub fn recover_entries(
                             let off = lcn
                                 .checked_add(done_c)
                                 .and_then(|v| v.checked_mul(cs))
-                                .ok_or_else(|| "オフセットが範囲外です".to_string())?;
+                                .ok_or_else(|| crate::i18n::tr("ErrOffsetRange").to_string())?;
                             let mut ok = false;
                             for _ in 0..3 {
                                 if vol.read_exact_at(off, &mut buf).is_ok() {
@@ -680,7 +682,7 @@ pub fn recover_entries(
                         let to_write = remaining.min(bytes) as usize;
                         if to_write > 0 {
                             f.write_all(&buf[..to_write])
-                                .map_err(|err| format!("書き込みエラー: {}", err))?;
+                                .map_err(|err| crate::i18n::trf("ErrWrite", &[crate::i18n::Arg::from(err.to_string())]))?;
                             remaining -= to_write as u64;
                         }
                         done_c += n_c;
@@ -690,7 +692,7 @@ pub fn recover_entries(
                     }
                 }
                 f.flush()
-                    .map_err(|err| format!("書き込みエラー: {}", err))?;
+                    .map_err(|err| crate::i18n::trf("ErrWrite", &[crate::i18n::Arg::from(err.to_string())]))?;
                 set_file_timestamps(&f, e.created, e.modified, e.accessed);
                 Ok(RecoveredFile {
                     name: base_name.clone(),
@@ -898,12 +900,12 @@ fn recover_compressed_runs(
         let to_write = remaining.min(out_chunk.len() as u64) as usize;
         if to_write > 0 {
             f.write_all(&out_chunk[..to_write])
-                .map_err(|err| format!("書き込みエラー: {}", err))?;
+                .map_err(|err| crate::i18n::trf("ErrWrite", &[crate::i18n::Arg::from(err.to_string())]))?;
             remaining -= to_write as u64;
         }
     }
     f.flush()
-        .map_err(|err| format!("書き込みエラー: {}", err))?;
+        .map_err(|err| crate::i18n::trf("ErrWrite", &[crate::i18n::Arg::from(err.to_string())]))?;
     set_file_timestamps(&f, e.created, e.modified, e.accessed);
     Ok(RecoveredFile {
         name: base_name.to_string(),

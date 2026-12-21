@@ -69,9 +69,9 @@ pub fn detect(vol: &Volume) -> Result<FsDetect, String> {
     let mut buf = vec![0u8; 16384];
     let n = vol
         .read_at(0, &mut buf)
-        .map_err(|e| format!("ブートセクタ読み取りエラー: {}", e))?;
+        .map_err(|e| crate::i18n::trf("ErrBootRead", &[crate::i18n::Arg::from(e.to_string())]))?;
     if n < 512 {
-        return Err("ブートセクタを読み取れません".to_string());
+        return Err(crate::i18n::tr("ErrBootShort").to_string());
     }
     let b = &buf[..n];
     let fallback = vol.size;
@@ -206,7 +206,7 @@ pub fn detect(vol: &Volume) -> Result<FsDetect, String> {
         }
     }
 
-    Err("対応ファイルシステムを認識できません (NTFS / FAT / exFAT / ReFS / Ext / HFS / APFS / UFS)".to_string())
+    Err(crate::i18n::tr("ErrFsUnknown").to_string())
 }
 
 /// Open a volume (raw device, image file, or shadow copy) and detect its

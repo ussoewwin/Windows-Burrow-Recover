@@ -82,10 +82,12 @@ pub fn salvage_volume(
     progress: &dyn Fn(SalvageProgress),
 ) -> Result<SalvageResult, String> {
     std::fs::create_dir_all(out_dir).map_err(|e| {
-        format!(
-            "出力先フォルダを作成できません: {} ({})",
-            out_dir.display(),
-            e
+        crate::i18n::trf(
+            "ErrOutDirCreate",
+            &[
+                crate::i18n::Arg::from(out_dir.display().to_string()),
+                crate::i18n::Arg::from(e.to_string()),
+            ],
         )
     })?;
     let (vol, fs) = crate::fsdetect::open_any(volume_path)?;
@@ -109,7 +111,7 @@ pub fn salvage_volume(
     let grand_total = total_bytes.saturating_mul(passes as u64);
     let needles = build_needles(opts);
     if needles.is_empty() {
-        return Err("キーワードが空です".to_string());
+        return Err(crate::i18n::tr("ErrNeedleEmpty").to_string());
     }
     let max_needle = needles.iter().map(|n| n.len()).max().unwrap_or(1);
 
@@ -216,7 +218,7 @@ pub fn salvage_volume(
                                 while got < take {
                                     let r = vol
                                         .read_at(pos + got as u64, &mut b[got..])
-                                        .map_err(|e| format!("読み取りエラー: {}", e))?;
+                                        .map_err(|e| crate::i18n::trf("ErrRead", &[crate::i18n::Arg::from(e.to_string())]))?;
                                     if r == 0 {
                                         break;
                                     }
@@ -226,14 +228,14 @@ pub fn salvage_volume(
                                     break;
                                 }
                                 f.write_all(&b[..got])
-                                    .map_err(|e| format!("書き込みエラー: {}", e))?;
+                                    .map_err(|e| crate::i18n::trf("ErrWrite", &[crate::i18n::Arg::from(e.to_string())]))?;
                                 written += got as u64;
                                 pos += got as u64;
                                 if got < take {
                                     break;
                                 }
                             }
-                            f.flush().map_err(|e| format!("書き込みエラー: {}", e))?;
+                            f.flush().map_err(|e| crate::i18n::trf("ErrWrite", &[crate::i18n::Arg::from(e.to_string())]))?;
                             Ok(written)
                         })();
                         match written {

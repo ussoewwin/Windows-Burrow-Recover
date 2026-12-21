@@ -171,17 +171,20 @@ impl Volume {
         let (main_part, base, limit) = split_range_syntax(input.trim());
         let path = normalize_volume_path(main_part);
         if path.is_empty() {
-            return Err("ボリュームパスが空です".to_string());
+            return Err(crate::i18n::tr("ErrVolPathEmpty").to_string());
         }
         let raw = path.starts_with(r"\\.\") || path.starts_with(r"\\?\");
         let file = File::open(&path).map_err(|e| {
             if raw {
-                format!(
-                    "ボリュームを開けません: {} ({}) — 管理者権限で実行してください",
-                    path, e
+                crate::i18n::trf(
+                    "ErrOpenVolume",
+                    &[crate::i18n::Arg::from(path.as_str()), crate::i18n::Arg::from(e.to_string())],
                 )
             } else {
-                format!("ファイルを開けません: {} ({})", path, e)
+                crate::i18n::trf(
+                    "ErrOpenFile",
+                    &[crate::i18n::Arg::from(path.as_str()), crate::i18n::Arg::from(e.to_string())],
+                )
             }
         })?;
         let mut size = if raw {
@@ -405,14 +408,19 @@ impl Volume {
         while done < buf.len() {
             let pos = offset + done as u64;
             let n = self.read_at(pos, &mut buf[done..]).map_err(|e| {
-                format!("読み取りエラー (offset={}): {}", pos, e)
+                crate::i18n::trf(
+                    "ErrReadAt",
+                    &[crate::i18n::Arg::from(pos), crate::i18n::Arg::from(e.to_string())],
+                )
             })?;
             if n == 0 {
-                return Err(format!(
-                    "読み取りが途中で終了しました (offset={}, got={}/{})",
-                    pos,
-                    done,
-                    buf.len()
+                return Err(crate::i18n::trf(
+                    "ErrReadShort",
+                    &[
+                        crate::i18n::Arg::from(pos),
+                        crate::i18n::Arg::from(done),
+                        crate::i18n::Arg::from(buf.len()),
+                    ],
                 ));
             }
             done += n;

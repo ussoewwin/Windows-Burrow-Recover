@@ -1494,10 +1494,12 @@ pub fn recover_hits(
     progress: &dyn Fn(RecoverProgress),
 ) -> Result<RecoverReport, String> {
     std::fs::create_dir_all(out_dir).map_err(|e| {
-        format!(
-            "出力先フォルダを作成できません: {} ({})",
-            out_dir.display(),
-            e
+        crate::i18n::trf(
+            "ErrOutDirCreate",
+            &[
+                crate::i18n::Arg::from(out_dir.display().to_string()),
+                crate::i18n::Arg::from(e.to_string()),
+            ],
         )
     })?;
     let (vol, fs) = crate::fsdetect::open_any(volume_path)?;
@@ -1586,11 +1588,12 @@ pub fn recover_hits(
                     }
                 }
                 f.write_all(&buf)
-                    .map_err(|e| format!("書き込みエラー: {}", e))?;
+                    .map_err(|e| crate::i18n::trf("ErrWrite", &[crate::i18n::Arg::from(e.to_string())]))?;
                 off += n as u64;
                 remaining -= n as u64;
             }
-            f.flush().map_err(|e| format!("書き込みエラー: {}", e))?;
+            f.flush()
+                .map_err(|e| crate::i18n::trf("ErrWrite", &[crate::i18n::Arg::from(e.to_string())]))?;
             Ok(RecoveredFile {
                 name: h.name.clone(),
                 path: dest.to_string_lossy().to_string(),
