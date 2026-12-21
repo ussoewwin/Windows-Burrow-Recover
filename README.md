@@ -8,6 +8,10 @@
   <strong>An open-source Windows deleted-file recovery utility written in Rust — NTFS $MFT recovery, TRIM-aware raw reads, live fragment salvage, signature carving, and Volume Shadow Copy sources, with a six-language GUI.</strong>
 </p>
 
+<p align="center">
+  📖 <a href="md/USER_GUIDE.md"><strong>Complete User Guide</strong></a>
+</p>
+
 ---
 
 ## Features
@@ -52,6 +56,12 @@ Custom title bar with mascot icon, pill navigation, target volume selector, scan
 ---
 
 ## Usage
+
+For full step-by-step instructions, URI syntax (`raid://`, `bitlocker://`, `path@offset+size`), custom `filetypes.txt` / `filetypes.xml` definitions, all `settings.txt` keys, recovery playbooks, and troubleshooting, see:
+
+- **[Complete User Guide](md/USER_GUIDE.md)**
+
+Quick start:
 
 0. **Disk tools** tab (optional): create an image of a failing volume (**Create image**) and/or scan for lost partitions (**Scan partitions**) — select a candidate and **Use selected partition as target** (sets `path@offset+size`). Edit `filetypes.txt` next to the exe to add custom signatures (reload in Settings).
 1. Start `BurrowRecover.exe` and accept the elevation prompt.
