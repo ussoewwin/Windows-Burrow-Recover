@@ -239,21 +239,32 @@ fn run_full_scan(args: &[String]) -> i32 {
     use std::sync::atomic::AtomicBool;
     use std::time::Instant;
 
-    fn emit(lines: &mut Vec<String>, s: String) {
+    type Log = std::cell::RefCell<Option<std::fs::File>>;
+
+    fn emit(log: &Log, s: String) {
         println!("{}", s);
-        lines.push(s);
+        if let Ok(mut g) = log.try_borrow_mut() {
+            if let Some(f) = g.as_mut() {
+                use std::io::Write;
+                let _ = writeln!(f, "{}", s);
+                let _ = f.flush();
+            }
+        }
     }
 
     let vol_path = args.get(2).cloned().unwrap_or_else(|| "D:".to_string());
     let out_file = args.get(3).cloned();
-    let mut lines: Vec<String> = Vec::new();
+    // The log file is written and flushed line by line so progress is visible
+    // while a multi-hour scan is running.
+    let log: Log = std::cell::RefCell::new(
+        out_file
+            .as_ref()
+            .and_then(|p| std::fs::File::create(p).ok()),
+    );
     let (fs_name, vol_bytes) = match fsdetect::open_any(&vol_path) {
         Ok((_, fs)) => (fs.name.to_string(), fs.volume_size),
         Err(e) => {
-            emit(&mut lines, format!("full_scan_open_err {}", e));
-            if let Some(path) = out_file {
-                let _ = std::fs::write(path, lines.join("\r\n") + "\r\n");
-            }
+            emit(&log, format!("full_scan_open_err {}", e));
             return 1;
         }
     };
@@ -263,9 +274,12 @@ fn run_full_scan(args: &[String]) -> i32 {
     let last = Cell::new(Instant::now());
     let res = scan::scan_volume(&vol_path, &opts, &cancel, &|p| {
         if last.get().elapsed().as_secs() >= 30 {
-            println!(
-                "progress stage={} done={} total={} found={}",
-                p.stage, p.done, p.total, p.found
+            emit(
+                &log,
+                format!(
+                    "progress stage={} done={} total={} found={}",
+                    p.stage, p.done, p.total, p.found
+                ),
             );
             last.set(Instant::now());
         }
@@ -277,21 +291,21 @@ fn run_full_scan(args: &[String]) -> i32 {
             let gb = vol_bytes as f64 / 1e9;
             let gbs = gb / el.max(1e-9);
             emit(
-                &mut lines,
+                &log,
                 format!(
                     "full_scan fs={} volume_bytes={} volume_gb={:.1} elapsed={:.1}s speed={:.2} GB/s",
                     fs_name, vol_bytes, gb, el, gbs
                 ),
             );
             emit(
-                &mut lines,
+                &log,
                 format!(
                     "records total={} scanned={}",
                     sr.total_records, sr.scanned_records
                 ),
             );
             emit(
-                &mut lines,
+                &log,
                 format!(
                     "fs_entries={} entries_total={}",
                     fs_entries,
@@ -299,7 +313,7 @@ fn run_full_scan(args: &[String]) -> i32 {
                 ),
             );
             emit(
-                &mut lines,
+                &log,
                 format!(
                     "raw_found={} raw_listed={} raw_in_use={} raw_truncated={} fs_truncated={}",
                     sr.raw_found, sr.raw_listed, sr.raw_in_use, sr.raw_truncated, sr.truncated
@@ -308,13 +322,10 @@ fn run_full_scan(args: &[String]) -> i32 {
             0
         }
         Err(e) => {
-            emit(&mut lines, format!("full_scan_err {}", e));
+            emit(&log, format!("full_scan_err {}", e));
             1
         }
     };
-    if let Some(path) = out_file {
-        let _ = std::fs::write(path, lines.join("\r\n") + "\r\n");
-    }
     code
 }
 
