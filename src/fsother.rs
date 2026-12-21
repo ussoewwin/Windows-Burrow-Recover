@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::carve;
 use crate::fsdetect::{FsDetect, FsKind};
 use crate::ntfs::{BootInfo, DataRun};
-use crate::scan::{MftEntry, ScanProgress, ScanResult, CANCELLED};
+use crate::scan::{self, MftEntry, ScanProgress, ScanResult, CANCELLED};
 use crate::volume::{drive_prefix, Volume};
 
 fn le16(b: &[u8], o: usize) -> Option<u16> {
@@ -1325,9 +1325,21 @@ pub fn scan_other(
         found: 0,
     });
     match fs.kind {
-        FsKind::Fat => scan_fat(vol, fs, cancel, progress),
-        FsKind::ExFat => scan_exfat(vol, fs, cancel, progress),
-        FsKind::Ext => scan_ext(vol, fs, cancel, progress),
+        FsKind::Fat => {
+            let mut sr = scan_fat(vol, fs, cancel, progress)?;
+            scan::append_full_volume_raw(vol, fs.unit_size.max(512), fs.volume_size, &mut sr.entries, cancel, progress)?;
+            Ok(sr)
+        }
+        FsKind::ExFat => {
+            let mut sr = scan_exfat(vol, fs, cancel, progress)?;
+            scan::append_full_volume_raw(vol, fs.unit_size.max(512), fs.volume_size, &mut sr.entries, cancel, progress)?;
+            Ok(sr)
+        }
+        FsKind::Ext => {
+            let mut sr = scan_ext(vol, fs, cancel, progress)?;
+            scan::append_full_volume_raw(vol, fs.unit_size.max(512), fs.volume_size, &mut sr.entries, cancel, progress)?;
+            Ok(sr)
+        }
         FsKind::Hfs | FsKind::Apfs | FsKind::Ufs | FsKind::Refs => {
             scan_raw(vol, fs, cancel, progress)
         }

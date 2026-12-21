@@ -547,7 +547,20 @@ fn synthetic_ntfs_scan_recover_carve() {
     assert!(names.contains(&"olddir"));
     assert!(names.contains(&"split.bin"), "names={:?}", names);
     assert!(!names.contains(&"alive.bin"), "active files must not be listed");
-    assert_eq!(res.entries.len(), 6, "names={:?}", names);
+    let mft_entries = res
+        .entries
+        .iter()
+        .filter(|e| e.record_no < 10_000_000_000)
+        .count();
+    assert_eq!(mft_entries, 6, "names={:?}", names);
+    assert!(
+        res.entries
+            .iter()
+            .any(|e| e.name.starts_with("carved_png_") && e.byte_start == Some(200 * CLUSTER as u64)),
+        "full-volume raw scan hits missing: {:?}",
+        names
+    );
+    assert!(res.entries.len() > 6);
 
     let split = res.entries.iter().find(|e| e.name == "split.bin").unwrap();
     assert_eq!(split.size, 8192);

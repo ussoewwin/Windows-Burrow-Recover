@@ -16,8 +16,8 @@
 //! most data clusters.
 
 use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Read, Seek, SeekFrom};
-use std::os::windows::fs::OpenOptionsExt;
+use std::io::ErrorKind;
+use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 
 use windows_sys::Win32::Storage::FileSystem::IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS;
@@ -78,11 +78,12 @@ fn read_aligned_raw(
     let mis = p % 4096;
     let off = if mis == 0 { 0 } else { 4096 - mis };
     let tmp = &mut backing[off..off + want];
-    let mut f = file;
-    f.seek(SeekFrom::Start(base.saturating_add(start)))?;
     let mut got = 0usize;
     while got < want {
-        match f.read(&mut tmp[got..]) {
+        match file.seek_read(
+            &mut tmp[got..],
+            base.saturating_add(start).saturating_add(got as u64),
+        ) {
             Ok(0) => break,
             Ok(n) => got += n,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -269,11 +270,12 @@ impl Volume {
             return Ok(0);
         }
         if !self.raw {
-            let mut f = &self.file;
-            f.seek(SeekFrom::Start(offset))?;
             let mut total = 0usize;
             while total < buf.len() {
-                match f.read(&mut buf[total..]) {
+                match self
+                    .file
+                    .seek_read(&mut buf[total..], offset.saturating_add(total as u64))
+                {
                     Ok(0) => break,
                     Ok(n) => total += n,
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,

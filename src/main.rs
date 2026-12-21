@@ -143,10 +143,105 @@ fn run_probe(args: &[String]) -> i32 {
     code
 }
 
+fn run_io_sample(args: &[String]) -> i32 {
+    use burrowrecover::fsdetect;
+    use std::time::Instant;
+
+    let vol_path = args.get(2).cloned().unwrap_or_else(|| "D:".to_string());
+    let mb: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(512);
+    let out_file = args.get(4).cloned();
+    let line;
+    match fsdetect::open_any(&vol_path) {
+        Ok((vol, fs)) => {
+            let bytes = mb.saturating_mul(1024 * 1024);
+            let mut buf = vec![0u8; 8 * 1024 * 1024];
+            let t0 = Instant::now();
+            let mut done = 0u64;
+            while done < bytes {
+                let n = (bytes - done).min(buf.len() as u64) as usize;
+                match vol.read_at(done, &mut buf[..n]) {
+                    Ok(g) if g > 0 => done += g as u64,
+                    _ => break,
+                }
+            }
+            let el = t0.elapsed().as_secs_f64();
+            let gbs = (done as f64 / 1e9) / el.max(1e-9);
+            line = format!(
+                "io_sample fs={} bytes={} elapsed={:.2}s speed={:.2} GB/s",
+                fs.name, done, el, gbs
+            );
+        }
+        Err(e) => line = format!("io_sample_err {}", e),
+    }
+    println!("{}", line);
+    if let Some(p) = out_file {
+        let _ = std::fs::write(p, line + "
+");
+    }
+    0
+}
+
+fn run_deep_sample(args: &[String]) -> i32 {
+    use burrowrecover::carve;
+    use burrowrecover::fsdetect;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
+    let vol_path = args.get(2).cloned().unwrap_or_else(|| "D:".to_string());
+    let mb: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(512);
+    let out_file = args.get(4).cloned();
+    let max_mb: u64 = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(512);
+    let line;
+    match fsdetect::open_any(&vol_path) {
+        Ok((vol, fs)) => {
+            let unit = fs.unit_size.max(512);
+            let bytes = mb.saturating_mul(1024 * 1024);
+            let clusters = (bytes / unit).max(1);
+            let runs = vec![(0u64, clusters)];
+            let cancel = AtomicBool::new(false);
+            let t0 = Instant::now();
+            let res = carve::carve_runs(
+                &vol,
+                unit,
+                &runs,
+                max_mb.saturating_mul(1024 * 1024),
+                &cancel,
+                &|_| {},
+            );
+            let el = t0.elapsed().as_secs_f64();
+            match res {
+                Ok(r) => {
+                    let gb = r.scanned_bytes as f64 / 1e9;
+                    let gbs = gb / el.max(1e-9);
+                    let total_gb = fs.volume_size as f64 / 1e9;
+                    let est_min = if gbs > 0.0 { total_gb / gbs / 60.0 } else { 0.0 };
+                    line = format!(
+                        "deep_sample fs={} unit={} scanned={} bytes elapsed={:.2}s speed={:.2} GB/s hits={} volume={:.1} GB estimated_full_scan={:.1} min",
+                        fs.name, unit, r.scanned_bytes, el, gbs, r.hits.len(), total_gb, est_min
+                    );
+                }
+                Err(e) => line = format!("deep_sample_err {}", e),
+            }
+        }
+        Err(e) => line = format!("deep_sample_open_err {}", e),
+    }
+    println!("{}", line);
+    if let Some(p) = out_file {
+        let _ = std::fs::write(p, line + "\r\n");
+    }
+    0
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() > 1 && args[1] == "--probe" {
         std::process::exit(run_probe(&args));
+    }
+    if args.len() > 1 && args[1] == "--io-sample" {
+        std::process::exit(run_io_sample(&args));
+    }
+    if args.len() > 1 && args[1] == "--deep-sample" {
+        std::process::exit(run_deep_sample(&args));
     }
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("BurrowRecover")

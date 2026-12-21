@@ -959,16 +959,29 @@ impl App {
         match m {
             Msg::ScanProg(p) => {
                 let stage = t(lang, p.stage);
-                self.prog_text = tf(
-                    lang,
-                    "ProgScan",
-                    &[
-                        Arg::from(stage),
-                        Arg::from(p.done),
-                        Arg::from(p.total),
-                        Arg::from(p.found),
-                    ],
-                );
+                if p.stage == "StageDeepScan" {
+                    self.prog_text = tf(
+                        lang,
+                        "ProgDeepScan",
+                        &[
+                            Arg::from(stage),
+                            Arg::from(fmt_size(p.done)),
+                            Arg::from(fmt_size(p.total)),
+                            Arg::from(p.found),
+                        ],
+                    );
+                } else {
+                    self.prog_text = tf(
+                        lang,
+                        "ProgScan",
+                        &[
+                            Arg::from(stage),
+                            Arg::from(p.done),
+                            Arg::from(p.total),
+                            Arg::from(p.found),
+                        ],
+                    );
+                }
                 self.status_text = self.prog_text.clone();
                 self.prog_frac = if p.total > 0 {
                     (p.done as f32 / p.total as f32).clamp(0.0, 1.0)

@@ -182,8 +182,64 @@ fn find_forward(
     None
 }
 
-fn zip_size(vol: &Volume, abs: u64, max_size: u64, cancel: &AtomicBool) -> Option<u64> {
-    let h = read_n(vol, abs, 30)?;
+fn read_at_ctx(
+    vol: &Volume,
+    abs: u64,
+    n: usize,
+    chunk: &[u8],
+    chunk_abs: u64,
+) -> Option<Vec<u8>> {
+    if abs >= chunk_abs {
+        let rel = (abs - chunk_abs) as usize;
+        if rel + n <= chunk.len() {
+            return Some(chunk[rel..rel + n].to_vec());
+        }
+    }
+    read_n(vol, abs, n)
+}
+
+fn find_forward_ctx(
+    vol: &Volume,
+    from: u64,
+    max_len: u64,
+    needle: &[u8],
+    cancel: &AtomicBool,
+    chunk: &[u8],
+    chunk_abs: u64,
+) -> Option<u64> {
+    if needle.is_empty() {
+        return None;
+    }
+    let volume_end = if vol.size > 0 { vol.size } else { u64::MAX };
+    let limit = from.saturating_add(max_len).min(volume_end);
+    let chunk_end = chunk_abs.saturating_add(chunk.len() as u64);
+    if from >= chunk_abs && from < chunk_end {
+        let rel = (from - chunk_abs) as usize;
+        if let Some(p) = memmem::find(&chunk[rel..], needle) {
+            let abs = from + p as u64;
+            if abs <= limit && abs + needle.len() as u64 <= chunk_end.min(limit) {
+                return Some(abs);
+            }
+        }
+        let next_start = chunk_end.saturating_sub((needle.len() as u64).saturating_sub(1));
+        let start = next_start.max(from);
+        if start >= limit {
+            return None;
+        }
+        return find_forward(vol, start, limit - start, needle, cancel);
+    }
+    find_forward(vol, from, max_len, needle, cancel)
+}
+
+fn zip_size(
+    vol: &Volume,
+    abs: u64,
+    max_size: u64,
+    cancel: &AtomicBool,
+    chunk: &[u8],
+    chunk_abs: u64,
+) -> Option<u64> {
+    let h = read_at_ctx(vol, abs, 30, chunk, chunk_abs)?;
     let version = u16::from_le_bytes([h[4], h[5]]);
     let method = u16::from_le_bytes([h[8], h[9]]);
     let fnlen = u16::from_le_bytes([h[26], h[27]]) as usize;
@@ -191,11 +247,11 @@ fn zip_size(vol: &Volume, abs: u64, max_size: u64, cancel: &AtomicBool) -> Optio
     if version > 100 || method > 99 || fnlen == 0 || fnlen > 1024 || extralen > 4096 {
         return None;
     }
-    let eocd = find_forward(vol, abs + 4, max_size, SIG_EOCD, cancel)?;
+    let eocd = find_forward_ctx(vol, abs + 4, max_size, SIG_EOCD, cancel, chunk, chunk_abs)?;
     if eocd <= abs {
         return None;
     }
-    let e = read_n(vol, eocd, 22)?;
+    let e = read_at_ctx(vol, eocd, 22, chunk, chunk_abs)?;
     if &e[0..4] != SIG_EOCD {
         return None;
     }
@@ -207,12 +263,19 @@ fn zip_size(vol: &Volume, abs: u64, max_size: u64, cancel: &AtomicBool) -> Optio
     Some(end - abs)
 }
 
-fn png_size(vol: &Volume, abs: u64, max_size: u64, cancel: &AtomicBool) -> Option<u64> {
-    let h = read_n(vol, abs, 33)?;
+fn png_size(
+    vol: &Volume,
+    abs: u64,
+    max_size: u64,
+    cancel: &AtomicBool,
+    chunk: &[u8],
+    chunk_abs: u64,
+) -> Option<u64> {
+    let h = read_at_ctx(vol, abs, 33, chunk, chunk_abs)?;
     if &h[12..16] != b"IHDR" {
         return None;
     }
-    let iend = find_forward(vol, abs + 8, max_size, b"IEND", cancel)?;
+    let iend = find_forward_ctx(vol, abs + 8, max_size, b"IEND", cancel, chunk, chunk_abs)?;
     let end = iend.checked_add(8)?;
     if end <= abs || end - abs > max_size {
         return None;
@@ -220,8 +283,23 @@ fn png_size(vol: &Volume, abs: u64, max_size: u64, cancel: &AtomicBool) -> Optio
     Some(end - abs)
 }
 
-fn jpg_size(vol: &Volume, abs: u64, max_size: u64, cancel: &AtomicBool) -> Option<u64> {
-    let e = find_forward(vol, abs + 3, max_size, &[0xFF, 0xD9], cancel)?;
+fn jpg_size(
+    vol: &Volume,
+    abs: u64,
+    max_size: u64,
+    cancel: &AtomicBool,
+    chunk: &[u8],
+    chunk_abs: u64,
+) -> Option<u64> {
+    let e = find_forward_ctx(
+        vol,
+        abs + 3,
+        max_size,
+        &[0xFF, 0xD9],
+        cancel,
+        chunk,
+        chunk_abs,
+    )?;
     let end = e.checked_add(2)?;
     if end <= abs || end - abs < 4 || end - abs > max_size {
         return None;
@@ -229,19 +307,27 @@ fn jpg_size(vol: &Volume, abs: u64, max_size: u64, cancel: &AtomicBool) -> Optio
     Some(end - abs)
 }
 
-fn pdf_size(vol: &Volume, abs: u64, max_size: u64, cancel: &AtomicBool) -> Option<u64> {
-    let v = read_n(vol, abs + 5, 1)?;
+fn pdf_size(
+    vol: &Volume,
+    abs: u64,
+    max_size: u64,
+    cancel: &AtomicBool,
+    chunk: &[u8],
+    chunk_abs: u64,
+) -> Option<u64> {
+    let v = read_at_ctx(vol, abs + 5, 1, chunk, chunk_abs)?;
     if !v[0].is_ascii_digit() {
         return None;
     }
-    let e = find_forward(vol, abs + 5, max_size, b"%%EOF", cancel)?;
+    let e = find_forward_ctx(vol, abs + 5, max_size, b"%%EOF", cancel, chunk, chunk_abs)?;
     let mut end = e.checked_add(5)?;
-    let mut b1 = [0u8; 1];
-    if vol.read_at(end, &mut b1).ok()? == 1 {
+    if let Some(b1) = read_at_ctx(vol, end, 1, chunk, chunk_abs) {
         if b1[0] == b'\r' {
             end += 1;
-            if vol.read_at(end, &mut b1).ok()? == 1 && b1[0] == b'\n' {
-                end += 1;
+            if let Some(b2) = read_at_ctx(vol, end, 1, chunk, chunk_abs) {
+                if b2[0] == b'\n' {
+                    end += 1;
+                }
             }
         } else if b1[0] == b'\n' {
             end += 1;
@@ -485,18 +571,177 @@ fn validate(
     abs: u64,
     max_size: u64,
     cancel: &AtomicBool,
+    chunk: &[u8],
+    chunk_abs: u64,
 ) -> Option<(&'static str, &'static str, u64, u64)> {
     match kind {
-        Kind::Zip => zip_size(vol, abs, max_size, cancel).map(|s| ("zip", "zip", abs, s)),
-        Kind::Png => png_size(vol, abs, max_size, cancel).map(|s| ("png", "png", abs, s)),
-        Kind::Jpg => jpg_size(vol, abs, max_size, cancel).map(|s| ("jpg", "jpg", abs, s)),
-        Kind::Pdf => pdf_size(vol, abs, max_size, cancel).map(|s| ("pdf", "pdf", abs, s)),
+        Kind::Zip => zip_size(vol, abs, max_size, cancel, chunk, chunk_abs)
+            .map(|s| ("zip", "zip", abs, s)),
+        Kind::Png => png_size(vol, abs, max_size, cancel, chunk, chunk_abs)
+            .map(|s| ("png", "png", abs, s)),
+        Kind::Jpg => jpg_size(vol, abs, max_size, cancel, chunk, chunk_abs)
+            .map(|s| ("jpg", "jpg", abs, s)),
+        Kind::Pdf => pdf_size(vol, abs, max_size, cancel, chunk, chunk_abs)
+            .map(|s| ("pdf", "pdf", abs, s)),
         Kind::SevenZ => sevenz_size(vol, abs, max_size).map(|s| ("7z", "7z", abs, s)),
         Kind::Bmp => bmp_size(vol, abs, max_size).map(|s| ("bmp", "bmp", abs, s)),
         Kind::Gif => gif_info(vol, abs, max_size).map(|(ext, s)| ("gif", ext, abs, s)),
         Kind::Riff => riff_info(vol, abs, max_size).map(|(ext, s)| ("riff", ext, abs, s)),
         Kind::Sqlite => sqlite_size(vol, abs, max_size).map(|s| ("sqlite", "sqlite", abs, s)),
         Kind::Mp4 => mp4_info(vol, abs, max_size).map(|(ext, start, s)| ("mp4", ext, start, s)),
+    }
+}
+
+/// Cheap in-memory pre-check run on the already-read chunk before any disk
+/// validation. Rejects most false signature matches (especially 2-byte `BM`).
+fn fast_precheck(kind: Kind, s: &[u8]) -> bool {
+    match kind {
+        Kind::Bmp => {
+            if s.len() < 18 || &s[0..2] != SIG_BMP {
+                return false;
+            }
+            let fs = u32::from_le_bytes([s[2], s[3], s[4], s[5]]) as u64;
+            if fs < 26 {
+                return false;
+            }
+            if s[6] != 0 || s[7] != 0 || s[8] != 0 || s[9] != 0 {
+                return false;
+            }
+            let off = u32::from_le_bytes([s[10], s[11], s[12], s[13]]) as u64;
+            if off < 14 || off > fs {
+                return false;
+            }
+            let dib = u32::from_le_bytes([s[14], s[15], s[16], s[17]]);
+            matches!(dib, 12 | 40 | 52 | 56 | 64 | 108 | 124)
+        }
+        Kind::Zip => {
+            if s.len() < 30 {
+                return false;
+            }
+            let version = u16::from_le_bytes([s[4], s[5]]);
+            let method = u16::from_le_bytes([s[8], s[9]]);
+            let fnlen = u16::from_le_bytes([s[26], s[27]]) as usize;
+            let extralen = u16::from_le_bytes([s[28], s[29]]) as usize;
+            if !(version <= 100 && method <= 99 && fnlen > 0 && fnlen <= 1024 && extralen <= 4096)
+            {
+                return false;
+            }
+            if s.len() >= 30 + fnlen {
+                for &b in &s[30..30 + fnlen] {
+                    if b < 0x20 || b == 0x7F {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        Kind::Png => s.len() >= 16 && &s[12..16] == b"IHDR",
+        Kind::Jpg => {
+            s.len() >= 5
+                && s[3] == 0xFF
+                && matches!(
+                    s[4],
+                    0xE0..=0xEF | 0xDB | 0xC0..=0xCF | 0xDD | 0xFE | 0xDA
+                )
+        }
+        Kind::Pdf => s.len() >= 6 && s[5].is_ascii_digit(),
+        Kind::Riff => s.len() >= 12 && matches!(&s[8..12], b"WAVE" | b"AVI " | b"WEBP"),
+        Kind::Mp4 => s.len() >= 12,
+        _ => true,
+    }
+}
+
+enum Inline {
+    Hit(&'static str, &'static str, u64, u64),
+    Invalid,
+    Fallback,
+}
+
+/// Size validation entirely from bytes already present in the chunk (no disk
+/// reads) for formats whose header carries their total size.
+fn validate_inline(kind: Kind, s: &[u8], abs: u64, max_size: u64, vol_size: u64) -> Inline {
+    match kind {
+        Kind::Bmp => {
+            if s.len() < 18 {
+                return Inline::Fallback;
+            }
+            let file_size = u32::from_le_bytes([s[2], s[3], s[4], s[5]]) as u64;
+            if file_size < 26 || file_size > max_size {
+                return Inline::Invalid;
+            }
+            if vol_size > 0 && abs.saturating_add(file_size) > vol_size {
+                return Inline::Invalid;
+            }
+            Inline::Hit("bmp", "bmp", abs, file_size)
+        }
+        Kind::Riff => {
+            if s.len() < 12 {
+                return Inline::Fallback;
+            }
+            let size = u32::from_le_bytes([s[4], s[5], s[6], s[7]]) as u64;
+            let total = size + 8;
+            if size < 4 || total > max_size {
+                return Inline::Invalid;
+            }
+            if vol_size > 0 && abs.saturating_add(total) > vol_size {
+                return Inline::Invalid;
+            }
+            let ext = match &s[8..12] {
+                b"WAVE" => "wav",
+                b"AVI " => "avi",
+                b"WEBP" => "webp",
+                _ => return Inline::Invalid,
+            };
+            Inline::Hit("riff", ext, abs, total)
+        }
+        Kind::Sqlite => {
+            if s.len() < 32 {
+                return Inline::Fallback;
+            }
+            if &s[0..16] != SIG_SQLITE {
+                return Inline::Invalid;
+            }
+            let ps_raw = u16::from_be_bytes([s[16], s[17]]);
+            let page_size = if ps_raw == 1 { 65536u64 } else { ps_raw as u64 };
+            if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() {
+                return Inline::Invalid;
+            }
+            let pages = u32::from_be_bytes([s[28], s[29], s[30], s[31]]) as u64;
+            if pages == 0 {
+                return Inline::Invalid;
+            }
+            let Some(size) = pages.checked_mul(page_size) else {
+                return Inline::Invalid;
+            };
+            if size > max_size || (vol_size > 0 && abs.saturating_add(size) > vol_size) {
+                return Inline::Invalid;
+            }
+            Inline::Hit("sqlite", "sqlite", abs, size)
+        }
+        Kind::SevenZ => {
+            if s.len() < 32 {
+                return Inline::Fallback;
+            }
+            if &s[0..6] != SIG_7Z {
+                return Inline::Invalid;
+            }
+            let next_off = u64::from_le_bytes(s[12..20].try_into().unwrap_or([0; 8]));
+            let next_size = u64::from_le_bytes(s[20..28].try_into().unwrap_or([0; 8]));
+            let Some(total) = 32u64
+                .checked_add(next_off)
+                .and_then(|v| v.checked_add(next_size))
+            else {
+                return Inline::Invalid;
+            };
+            if total < 32 || total > max_size {
+                return Inline::Invalid;
+            }
+            if vol_size > 0 && abs.saturating_add(total) > vol_size {
+                return Inline::Invalid;
+            }
+            Inline::Hit("7z", "7z", abs, total)
+        }
+        _ => Inline::Fallback,
     }
 }
 
@@ -523,6 +768,9 @@ fn push_hit(
 }
 
 /// Core carving over explicit runs expressed in units of `unit` bytes.
+/// Core carving over explicit runs expressed in units of `unit` bytes.
+/// Work is split into 8 MiB chunks scanned in parallel (each chunk reads 64
+/// extra lookahead bytes so signatures crossing a chunk boundary are found).
 pub fn carve_runs(
     vol: &Volume,
     unit: u64,
@@ -531,87 +779,192 @@ pub fn carve_runs(
     cancel: &AtomicBool,
     progress: &dyn Fn(CarveProgress),
 ) -> Result<CarveResult, String> {
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+    let unit = unit.max(512);
     let total_bytes: u64 = runs.iter().map(|(_, c)| c.saturating_mul(unit)).sum();
-    let sigs: Vec<(&'static [u8], Kind)> = vec![
-        (SIG_ZIP, Kind::Zip),
-        (SIG_PNG, Kind::Png),
-        (SIG_JPG, Kind::Jpg),
-        (SIG_PDF, Kind::Pdf),
-        (SIG_7Z, Kind::SevenZ),
-        (SIG_BMP, Kind::Bmp),
-        (SIG_GIF87, Kind::Gif),
-        (SIG_GIF89, Kind::Gif),
-        (SIG_RIFF, Kind::Riff),
-        (SIG_SQLITE, Kind::Sqlite),
-        (SIG_FTYP, Kind::Mp4),
-    ];
-    let finders: Vec<Finder> = sigs.iter().map(|(n, _)| Finder::new(n)).collect();
-    let max_needle = sigs.iter().map(|(n, _)| n.len()).max().unwrap_or(1);
-
-    let mut hits: Vec<CarveHit> = Vec::new();
-    let mut seen: HashSet<(u64, &'static str)> = HashSet::new();
-    let mut scanned_bytes: u64 = 0;
-    let chunk = 4 * 1024 * 1024u64;
-    let mut tail: Vec<u8> = Vec::new();
-
+    let chunk = 8u64 * 1024 * 1024;
+    let look = 64u64;
+    let mut tasks: Vec<(u64, u64)> = Vec::new();
     for &(start_cluster, count) in runs {
-        let base = start_cluster.saturating_mul(unit);
         let run_bytes = count.saturating_mul(unit);
         let mut done = 0u64;
-        tail.clear();
         while done < run_bytes {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(CANCELLED.to_string());
-            }
             let n = chunk.min(run_bytes - done);
-            let mut buf = vec![0u8; n as usize];
-            vol.read_exact_at(base + done, &mut buf)?;
-            let chunk_start = base + done;
-            let comb_base = chunk_start.saturating_sub(tail.len() as u64);
-            let mut combined = Vec::with_capacity(tail.len() + buf.len());
-            combined.extend_from_slice(&tail);
-            combined.extend_from_slice(&buf);
-
-            for (i, finder) in finders.iter().enumerate() {
-                let kind = sigs[i].1;
-                for p in finder.find_iter(&combined) {
-                    let abs = comb_base + p as u64;
-                    if abs >= chunk_start + n {
-                        break;
-                    }
-                    let key_start = if kind == Kind::Mp4 {
-                        abs.saturating_sub(4)
-                    } else {
-                        abs
-                    };
-                    if seen.contains(&(key_start, kind.id())) {
-                        continue;
-                    }
-                    if let Some((kid, ext, start, size)) =
-                        validate(vol, kind, abs, max_size, cancel)
-                    {
-                        push_hit(&mut hits, &mut seen, kid, ext, start, size);
-                    }
-                }
-            }
-
-            let keep = (max_needle.saturating_sub(1)).min(combined.len());
-            tail.clear();
-            tail.extend_from_slice(&combined[combined.len() - keep..]);
+            tasks.push((start_cluster.saturating_mul(unit) + done, n));
             done += n;
-            scanned_bytes += n;
-            progress(CarveProgress {
-                done: scanned_bytes,
-                total: total_bytes,
-                found: hits.len(),
-            });
         }
     }
+    if tasks.is_empty() {
+        return Ok(CarveResult {
+            hits: Vec::new(),
+            scanned_bytes: 0,
+        });
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 24)
+        .min(tasks.len());
 
+    let next_idx = AtomicUsize::new(0);
+    let done_bytes = AtomicU64::new(0);
+    let found_count = AtomicUsize::new(0);
+    let finished = AtomicUsize::new(0);
+
+    let results: Vec<Result<Vec<CarveHit>, String>> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..threads {
+            handles.push(scope.spawn(|| -> Result<Vec<CarveHit>, String> {
+                let sigs: Vec<(&'static [u8], Kind)> = vec![
+                    (SIG_ZIP, Kind::Zip),
+                    (SIG_PNG, Kind::Png),
+                    (SIG_JPG, Kind::Jpg),
+                    (SIG_PDF, Kind::Pdf),
+                    (SIG_7Z, Kind::SevenZ),
+                    (SIG_BMP, Kind::Bmp),
+                    (SIG_GIF87, Kind::Gif),
+                    (SIG_GIF89, Kind::Gif),
+                    (SIG_RIFF, Kind::Riff),
+                    (SIG_SQLITE, Kind::Sqlite),
+                    (SIG_FTYP, Kind::Mp4),
+                ];
+                let finders: Vec<Finder> = sigs.iter().map(|(n, _)| Finder::new(n)).collect();
+                let mut local_hits: Vec<CarveHit> = Vec::new();
+                let mut seen: HashSet<(u64, &'static str)> = HashSet::new();
+                let vol_size = vol.size;
+                let result = (|| -> Result<(), String> {
+                    loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= tasks.len() {
+                            break;
+                        }
+                        let (abs_start, len) = tasks[idx];
+                        let mut total_read = len;
+                        if vol_size > abs_start.saturating_add(len) {
+                            total_read += look.min(vol_size - (abs_start + len));
+                        }
+                        let mut buf = vec![0u8; total_read as usize];
+                        let got = vol.read_at(abs_start, &mut buf).map_err(|e| {
+                            format!("読み取りエラー (offset={}): {}", abs_start, e)
+                        })?;
+                        if (got as u64) < len {
+                            return Err(format!(
+                                "読み取りが途中で終了しました (offset={}, got={}/{})",
+                                abs_start, got, len
+                            ));
+                        }
+                        let buf = &buf[..got];
+                        if local_hits.len() < MAX_CARVE_HITS {
+                            for (i, finder) in finders.iter().enumerate() {
+                                let kind = sigs[i].1;
+                                for p in finder.find_iter(buf) {
+                                    if p as u64 >= len {
+                                        break;
+                                    }
+                                    if local_hits.len() >= MAX_CARVE_HITS {
+                                        break;
+                                    }
+                                    if kind == Kind::Mp4 {
+                                        if p < 4 {
+                                            continue;
+                                        }
+                                        let sz = u32::from_be_bytes([
+                                            buf[p - 4],
+                                            buf[p - 3],
+                                            buf[p - 2],
+                                            buf[p - 1],
+                                        ]);
+                                        if !(8..=1024 * 1024).contains(&sz) {
+                                            continue;
+                                        }
+                                    }
+                                    if !fast_precheck(kind, &buf[p..]) {
+                                        continue;
+                                    }
+                                    let abs = abs_start + p as u64;
+                                    let key_start = if kind == Kind::Mp4 {
+                                        abs.saturating_sub(4)
+                                    } else {
+                                        abs
+                                    };
+                                    if seen.contains(&(key_start, kind.id())) {
+                                        continue;
+                                    }
+                                    let valid = match validate_inline(
+                                        kind,
+                                        &buf[p..],
+                                        abs,
+                                        max_size,
+                                        vol_size,
+                                    ) {
+                                        Inline::Hit(kid, ext, start, size) => {
+                                            Some((kid, ext, start, size))
+                                        }
+                                        Inline::Invalid => None,
+                                        Inline::Fallback => {
+                                            validate(vol, kind, abs, max_size, cancel, buf, abs_start)
+                                        }
+                                    };
+                                    if let Some((kid, ext, start, size)) = valid {
+                                        let before = local_hits.len();
+                                        push_hit(&mut local_hits, &mut seen, kid, ext, start, size);
+                                        if local_hits.len() > before {
+                                            found_count.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        done_bytes.fetch_add(len, Ordering::Relaxed);
+                    }
+                    Ok(())
+                })();
+                finished.fetch_add(1, Ordering::Relaxed);
+                result.map(|()| local_hits)
+            }));
+        }
+        while finished.load(Ordering::Relaxed) < threads {
+            progress(CarveProgress {
+                done: done_bytes.load(Ordering::Relaxed),
+                total: total_bytes,
+                found: found_count.load(Ordering::Relaxed),
+            });
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| Err("carve worker panicked".to_string())))
+            .collect()
+    });
+
+    let mut hits: Vec<CarveHit> = Vec::new();
+    for r in results {
+        hits.extend(r?);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CANCELLED.to_string());
+    }
     hits.sort_by_key(|h| h.start);
+    let mut dedup: Vec<CarveHit> = Vec::with_capacity(hits.len());
+    let mut keys: HashSet<(u64, &'static str)> = HashSet::new();
+    for h in hits {
+        if keys.insert((h.start, h.kind)) {
+            dedup.push(h);
+        }
+    }
+    dedup.truncate(MAX_CARVE_HITS);
+    progress(CarveProgress {
+        done: total_bytes,
+        total: total_bytes,
+        found: dedup.len(),
+    });
     Ok(CarveResult {
-        hits,
-        scanned_bytes,
+        hits: dedup,
+        scanned_bytes: total_bytes,
     })
 }
 

@@ -623,6 +623,8 @@ pub fn scan_volume(
         }
     }
 
+    append_full_volume_raw(&vol, boot.cluster_size, boot.volume_size, &mut entries, cancel, progress)?;
+
     Ok(ScanResult {
         boot,
         entries,
@@ -630,4 +632,73 @@ pub fn scan_volume(
         scanned_records: scanned,
         volume_path: vol.path.clone(),
     })
+}
+
+/// Always-on full-volume pass: scan every cluster of the volume for Known File
+/// Types signatures and append the hits as raw-search entries.
+pub fn append_full_volume_raw(
+    vol: &Volume,
+    unit: u64,
+    volume_size: u64,
+    entries: &mut Vec<MftEntry>,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(ScanProgress),
+) -> Result<(), String> {
+    let unit = unit.max(1);
+    let total_units = (volume_size / unit).max(1);
+    progress(ScanProgress {
+        stage: "StageDeepScan",
+        done: 0,
+        total: volume_size.max(1),
+        found: entries.len(),
+    });
+    let runs = vec![(0u64, total_units)];
+    let max_size = 512u64 * 1024 * 1024;
+    let base_found = entries.len();
+    let carve_res = crate::carve::carve_runs(
+        vol,
+        unit,
+        &runs,
+        max_size,
+        cancel,
+        &|cp| {
+            progress(ScanProgress {
+                stage: "StageDeepScan",
+                done: cp.done,
+                total: cp.total.max(1),
+                found: base_found + cp.found,
+            });
+        },
+    )?;
+    let prefix = drive_prefix(&vol.path);
+    let base_no = 10_000_000_000u64 + entries.len() as u64;
+    for (i, h) in carve_res.hits.iter().enumerate() {
+        let full = format!("{}{}", prefix, h.name);
+        entries.push(MftEntry {
+            record_no: base_no + i as u64,
+            seq: 0,
+            is_dir: false,
+            name: h.name.clone(),
+            namespace: 0,
+            parent_record: 0,
+            parent_seq: 0,
+            full_path: full,
+            size: h.size,
+            allocated: h.size,
+            created: 0,
+            modified: 0,
+            accessed: 0,
+            file_flags: 0,
+            resident: false,
+            resident_data: Vec::new(),
+            runs: Vec::new(),
+            start_vcn: 0,
+            data_compressed: false,
+            data_encrypted: false,
+            clusters_free: None,
+            byte_start: Some(h.start),
+            byte_len: h.size,
+        });
+    }
+    Ok(())
 }
