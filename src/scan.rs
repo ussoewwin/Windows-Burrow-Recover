@@ -72,6 +72,25 @@ pub struct ScanResult {
     pub total_records: u64,
     pub scanned_records: u64,
     pub volume_path: String,
+    /// Full-volume raw pass: validated hits found (before the cap).
+    pub raw_found: usize,
+    /// Full-volume raw pass: hits added to `entries`.
+    pub raw_listed: usize,
+    /// Full-volume raw pass: hits whose start cluster is in use ($Bitmap).
+    pub raw_in_use: usize,
+    /// Full-volume raw pass: the hit cap was reached (see `raw_found`).
+    pub raw_truncated: bool,
+    /// Filesystem metadata pass: the entry cap was reached.
+    pub truncated: bool,
+}
+
+/// Statistics of one full-volume raw (Known File Types) pass.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RawScanStats {
+    pub found: usize,
+    pub listed: usize,
+    pub in_use: usize,
+    pub truncated: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -591,14 +610,19 @@ pub fn scan_volume(
         e.full_path = resolve_path(e.record_no, &e.name, e.parent_record, &dirs, &prefix);
     }
 
-    if opts.check_bitmap {
-        progress(ScanProgress {
-            stage: "StageBitmap",
-            done: 0,
-            total: 0,
-            found: entries.len(),
-        });
-        if let Ok(bitmap) = read_bitmap(&vol, &boot, &mft_runs) {
+    progress(ScanProgress {
+        stage: "StageBitmap",
+        done: 0,
+        total: 0,
+        found: entries.len(),
+    });
+    let bitmap = if opts.check_bitmap {
+        read_bitmap(&vol, &boot, &mft_runs).ok()
+    } else {
+        None
+    };
+    if let Some(bitmap) = bitmap.as_deref() {
+        {
             for e in entries.iter_mut() {
                 if e.is_dir || e.resident || e.runs.is_empty() {
                     continue;
@@ -623,7 +647,15 @@ pub fn scan_volume(
         }
     }
 
-    append_full_volume_raw(&vol, boot.cluster_size, boot.volume_size, &mut entries, cancel, progress)?;
+    let raw = append_full_volume_raw(
+        &vol,
+        boot.cluster_size,
+        boot.volume_size,
+        &mut entries,
+        bitmap.as_deref(),
+        cancel,
+        progress,
+    )?;
 
     Ok(ScanResult {
         boot,
@@ -631,6 +663,11 @@ pub fn scan_volume(
         total_records,
         scanned_records: scanned,
         volume_path: vol.path.clone(),
+        raw_found: raw.found,
+        raw_listed: raw.listed,
+        raw_in_use: raw.in_use,
+        raw_truncated: raw.truncated,
+        truncated: false,
     })
 }
 
@@ -641,9 +678,10 @@ pub fn append_full_volume_raw(
     unit: u64,
     volume_size: u64,
     entries: &mut Vec<MftEntry>,
+    bitmap: Option<&[u8]>,
     cancel: &AtomicBool,
     progress: &dyn Fn(ScanProgress),
-) -> Result<(), String> {
+) -> Result<RawScanStats, String> {
     let unit = unit.max(1);
     let total_units = (volume_size / unit).max(1);
     progress(ScanProgress {
@@ -670,10 +708,19 @@ pub fn append_full_volume_raw(
             });
         },
     )?;
-    let prefix = drive_prefix(&vol.path);
+    let _ = drive_prefix(&vol.path);
     let base_no = 10_000_000_000u64 + entries.len() as u64;
+    let mut stats = RawScanStats {
+        found: carve_res.total_found,
+        listed: 0,
+        in_use: 0,
+        truncated: carve_res.truncated,
+    };
     for (i, h) in carve_res.hits.iter().enumerate() {
-        let full = format!("{}{}", prefix, h.name);
+        let state = bitmap.map(|bm| !ntfs::bitmap_bit(bm, h.start / unit));
+        if state == Some(false) {
+            stats.in_use += 1;
+        }
         entries.push(MftEntry {
             record_no: base_no + i as u64,
             seq: 0,
@@ -682,7 +729,9 @@ pub fn append_full_volume_raw(
             namespace: 0,
             parent_record: 0,
             parent_seq: 0,
-            full_path: full,
+            // Raw hits have no directory path; left empty to keep millions of
+            // entries cheap. The name already carries kind + offset.
+            full_path: String::new(),
             size: h.size,
             allocated: h.size,
             created: 0,
@@ -695,10 +744,11 @@ pub fn append_full_volume_raw(
             start_vcn: 0,
             data_compressed: false,
             data_encrypted: false,
-            clusters_free: None,
+            clusters_free: state,
             byte_start: Some(h.start),
             byte_len: h.size,
         });
+        stats.listed += 1;
     }
-    Ok(())
+    Ok(stats)
 }

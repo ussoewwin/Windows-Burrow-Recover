@@ -410,6 +410,23 @@ fn write_image(path: &std::path::Path) -> Vec<u8> {
     // Cluster 102 stays all 0x00 (erased data).
     // Cluster 30: some data (reused).
     img[30 * CLUSTER..30 * CLUSTER + 4096].fill(0x5A);
+    // A PNG inside the in-use cluster 30 (must be reported as in-use by the raw pass).
+    let used_png_off = 30 * CLUSTER + 100;
+    let mut used_png: Vec<u8> = Vec::new();
+    used_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    used_png.extend_from_slice(&13u32.to_be_bytes());
+    used_png.extend_from_slice(b"IHDR");
+    used_png.extend_from_slice(&[0u8; 13]);
+    used_png.extend_from_slice(&[0u8; 4]);
+    used_png.extend_from_slice(&4u32.to_be_bytes());
+    used_png.extend_from_slice(b"IDAT");
+    used_png.extend_from_slice(&[1, 2, 3, 4]);
+    used_png.extend_from_slice(&[0u8; 4]);
+    used_png.extend_from_slice(&0u32.to_be_bytes());
+    used_png.extend_from_slice(b"IEND");
+    used_png.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
+    assert_eq!(used_png.len(), 61);
+    img[used_png_off..used_png_off + used_png.len()].copy_from_slice(&used_png);
     // Cluster 150 (alive.bin).
     img[150 * CLUSTER..150 * CLUSTER + 4096].fill(0x33);
     // Clusters 110/111 (split.bin fragments).
@@ -561,6 +578,36 @@ fn synthetic_ntfs_scan_recover_carve() {
         names
     );
     assert!(res.entries.len() > 6);
+    // Raw pass statistics and $Bitmap classification.
+    assert_eq!(res.raw_found, res.raw_listed, "no truncation expected");
+    assert!(!res.raw_truncated);
+    assert_eq!(res.raw_in_use, 1, "only the PNG in used cluster 30 is in use");
+    let used_hit = res
+        .entries
+        .iter()
+        .find(|e| e.byte_start == Some(30 * CLUSTER as u64 + 100))
+        .expect("in-use raw hit");
+    assert_eq!(used_hit.clusters_free, Some(false));
+    let free_hit = res
+        .entries
+        .iter()
+        .find(|e| e.byte_start == Some(200 * CLUSTER as u64))
+        .expect("free raw hit");
+    assert_eq!(free_hit.clusters_free, Some(true));
+    // A raw hit is selectable for recovery through the same entry list.
+    let raw_rep = recover::recover_entries(
+        img,
+        std::slice::from_ref(free_hit),
+        &dir.join("raw_out"),
+        false,
+        &cancel,
+        &|_| {},
+    )
+    .expect("raw recover ok");
+    assert!(raw_rep.errors.is_empty(), "errors={:?}", raw_rep.errors);
+    let raw_bytes = std::fs::read(&raw_rep.files[0].path).unwrap();
+    assert_eq!(raw_bytes.len(), 61);
+    assert_eq!(&raw_bytes[..8], b"\x89PNG\r\n\x1a\n");
 
     let split = res.entries.iter().find(|e| e.name == "split.bin").unwrap();
     assert_eq!(split.size, 8192);
@@ -649,7 +696,9 @@ fn synthetic_ntfs_scan_recover_carve() {
     let rec_reused = report.files.iter().find(|f| f.name == "reused.bin").unwrap();
     assert_eq!(rec_reused.clusters_total, 1);
     assert_eq!(rec_reused.clusters_data, 1);
-    assert!(std::fs::read(&rec_reused.path).unwrap().iter().all(|&b| b == 0x5A));
+    let reused_bytes = std::fs::read(&rec_reused.path).unwrap();
+    assert!(reused_bytes[..100].iter().all(|&b| b == 0x5A));
+    assert_eq!(&reused_bytes[100..108], &[0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
 
     // Preserve folder tree: docs\deleted.txt goes to out_tree\docs\deleted.txt
     let out_tree = dir.join("out_tree");
@@ -672,7 +721,11 @@ fn synthetic_ntfs_scan_recover_carve() {
     // -------------------------------------------------------------- carve
     let cres =
         carve::carve_volume(img, true, 16 * 1024 * 1024, &cancel, &|_| {}).expect("carve ok");
-    let png = cres.hits.iter().find(|h| h.kind == "png").expect("png hit");
+    let png = cres
+        .hits
+        .iter()
+        .find(|h| h.kind == "png" && h.start == 200 * CLUSTER as u64)
+        .expect("png hit at cluster 200");
     assert_eq!(png.start, 200 * CLUSTER as u64);
     assert_eq!(png.size, 61);
     let zip = cres.hits.iter().find(|h| h.kind == "zip").expect("zip hit");
@@ -785,5 +838,191 @@ fn salvage_finds_needle_and_saves_window() {
     drop(f);
     let res2 = salvage::salvage_volume(img, &opts2, &out2, &cancel, &|_| {}).expect("salvage2 ok");
     assert!(res2.saved.iter().any(|h| h.hit_offset == 400 * CLUSTER as u64 + 8));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+// ------------------------------------------- parallel chunk boundary test
+
+fn t_png() -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::new();
+    v.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    v.extend_from_slice(&13u32.to_be_bytes());
+    v.extend_from_slice(b"IHDR");
+    v.extend_from_slice(&[0u8; 13]);
+    v.extend_from_slice(&[0u8; 4]);
+    v.extend_from_slice(&4u32.to_be_bytes());
+    v.extend_from_slice(b"IDAT");
+    v.extend_from_slice(&[1, 2, 3, 4]);
+    v.extend_from_slice(&[0u8; 4]);
+    v.extend_from_slice(&0u32.to_be_bytes());
+    v.extend_from_slice(b"IEND");
+    v.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
+    assert_eq!(v.len(), 61);
+    v
+}
+
+fn t_zip(payload: usize) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::new();
+    v.extend_from_slice(b"PK\x03\x04");
+    v.extend_from_slice(&20u16.to_le_bytes());
+    v.extend_from_slice(&0u16.to_le_bytes());
+    v.extend_from_slice(&0u16.to_le_bytes());
+    v.extend_from_slice(&0u16.to_le_bytes());
+    v.extend_from_slice(&0u16.to_le_bytes());
+    v.extend_from_slice(&0u32.to_le_bytes());
+    v.extend_from_slice(&(payload as u32).to_le_bytes());
+    v.extend_from_slice(&(payload as u32).to_le_bytes());
+    v.extend_from_slice(&5u16.to_le_bytes());
+    v.extend_from_slice(&0u16.to_le_bytes());
+    v.extend_from_slice(b"a.txt");
+    v.extend_from_slice(&vec![0x41u8; payload]);
+    v.extend_from_slice(b"PK\x05\x06");
+    v.extend_from_slice(&[0u8; 18]);
+    v
+}
+
+fn t_jpg() -> Vec<u8> {
+    let mut v: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+    v.extend_from_slice(b"JFIF\0");
+    v.extend_from_slice(&[1, 1, 0, 0, 1, 0, 1, 0, 0]);
+    v.extend_from_slice(&[0xFF, 0xD9]);
+    v
+}
+
+fn t_7z() -> Vec<u8> {
+    let mut v = vec![0u8; 32];
+    v[0..6].copy_from_slice(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]);
+    v[7] = 4;
+    v[12..20].copy_from_slice(&100u64.to_le_bytes());
+    v[20..28].copy_from_slice(&50u64.to_le_bytes());
+    v
+}
+
+fn t_bmp() -> Vec<u8> {
+    let mut v = vec![0u8; 54];
+    v[0..2].copy_from_slice(b"BM");
+    v[2..6].copy_from_slice(&54u32.to_le_bytes());
+    v[10..14].copy_from_slice(&54u32.to_le_bytes());
+    v[14..18].copy_from_slice(&40u32.to_le_bytes());
+    v
+}
+
+fn t_gif() -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::new();
+    v.extend_from_slice(b"GIF89a");
+    v.extend_from_slice(&1u16.to_le_bytes());
+    v.extend_from_slice(&1u16.to_le_bytes());
+    v.push(0x00);
+    v.push(0);
+    v.push(0);
+    v.push(0x2C);
+    v.extend_from_slice(&[0u8; 8]);
+    v.push(0x00);
+    v.push(0x02);
+    v.push(0x01);
+    v.push(0x00);
+    v.push(0x00);
+    v.push(0x3B);
+    assert_eq!(v.len(), 28);
+    v
+}
+
+fn t_wav() -> Vec<u8> {
+    let mut v = vec![0u8; 44];
+    v[0..4].copy_from_slice(b"RIFF");
+    v[4..8].copy_from_slice(&36u32.to_le_bytes());
+    v[8..12].copy_from_slice(b"WAVE");
+    v
+}
+
+fn t_sqlite() -> Vec<u8> {
+    let mut v = vec![0u8; 512];
+    v[0..16].copy_from_slice(b"SQLite format 3\0");
+    v[16..18].copy_from_slice(&512u16.to_be_bytes());
+    v[28..32].copy_from_slice(&1u32.to_be_bytes());
+    v
+}
+
+fn t_mp4() -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::new();
+    v.extend_from_slice(&16u32.to_be_bytes());
+    v.extend_from_slice(b"ftyp");
+    v.extend_from_slice(b"isom");
+    v.extend_from_slice(&[0u8; 4]);
+    v.extend_from_slice(&8u32.to_be_bytes());
+    v.extend_from_slice(b"free");
+    v.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0]);
+    assert_eq!(v.len(), 32);
+    v
+}
+
+#[test]
+fn parallel_carve_across_chunk_boundaries() {
+    use burrowrecover::carve;
+    use burrowrecover::volume::Volume;
+
+    let dir = std::env::temp_dir().join(format!("wdr_boundary_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img_path = dir.join("big.img");
+    let mb8 = 8 * 1024 * 1024usize;
+    let total = 10 * mb8;
+    let mut img = vec![0u8; total];
+
+    // One object per 8 MiB chunk boundary (no overlaps), most straddling it.
+    // (kind, file start offset, bytes written, expected detected size)
+    let cases: Vec<(&str, usize, Vec<u8>, u64)> = vec![
+        ("png", mb8 - 20, t_png(), 61),
+        ("7z", 2 * mb8 - 12, t_7z(), 182), // 32 header + next header offset 100 + size 50
+        ("bmp", 3 * mb8 - 5, t_bmp(), 54),
+        ("gif", 4 * mb8 - 10, t_gif(), 28),
+        ("zip", 5 * mb8 - 10, t_zip(200), 257), // EOCD lies beyond the boundary
+        ("mp4", 6 * mb8 - 4, t_mp4(), 24),      // ftyp exactly on the boundary
+        ("mp4", 7 * mb8 - 2, t_mp4(), 24),      // size field straddles the boundary
+        ("riff", 8 * mb8 - 30, t_wav(), 44),
+        ("sqlite", 9 * mb8 - 40, t_sqlite(), 512),
+        ("jpg", 2 * mb8 + 12345, t_jpg(), 22),
+        ("zip", 0, t_zip(10), 67), // very first bytes of the volume
+    ];
+    for (_, off, bytes, _) in &cases {
+        img[*off..*off + bytes.len()].copy_from_slice(bytes);
+    }
+    std::fs::write(&img_path, &img).unwrap();
+
+    let vol = Volume::open(img_path.to_str().unwrap()).unwrap();
+    let cancel = AtomicBool::new(false);
+    let res = carve::carve_runs(
+        &vol,
+        4096,
+        &[(0u64, (total / 4096) as u64)],
+        512 * 1024 * 1024,
+        &cancel,
+        &|_| {},
+    )
+    .expect("carve ok");
+
+    for (kind, off, _bytes, expected) in &cases {
+        let h = res
+            .hits
+            .iter()
+            .find(|h| h.kind == *kind && h.start == *off as u64)
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing {} at {:#X}; hits={:?}",
+                    kind,
+                    off,
+                    res.hits
+                        .iter()
+                        .map(|h| (h.kind, h.start, h.size))
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(h.size, *expected, "{} size at {:#X}", kind, off);
+    }
+    assert_eq!(res.scanned_bytes, total as u64);
+    assert_eq!(res.total_found, res.hits.len(), "no truncation expected");
+    assert!(!res.truncated);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

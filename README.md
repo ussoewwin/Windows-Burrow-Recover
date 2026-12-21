@@ -16,7 +16,7 @@
 - **TRIM-aware raw volume reads**: Every cluster of a deleted file is read from the raw volume (`\\.\D:`) regardless of the `$Bitmap` state — free, partly reused, or TRIM-affected. Nothing is skipped because the volume reports the space as unused.
 - **Multi-path raw readers**: Besides the buffered volume handle, `BurrowRecover` opens an unbuffered `FILE_FLAG_NO_BUFFERING` handle and a `\\.\\PhysicalDriveN` handle mapped through `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`. Any region that comes back fully erased (0x00 / 0xFF) is re-read through every alternate path and the path returning the most data clusters is kept; the log reports when an alternate path improved a read.
 - **Non-NTFS filesystems** (`src/fsdetect.rs`, `src/fsother.rs`): automatic detection from the boot sector / superblock and deleted-file recovery for **FAT12/16/32** (8.3 + LFN directory entries, deleted entries and deleted directories, subdirectory walk, FAT chain with contiguous fallback), **exFAT** (directory entry sets including deleted InUse-bit sets, stream first cluster + data length, FAT chain with contiguous fallback), **Ext2/3/4** (deleted inode scan by dtime, direct + single/double/triple indirect block mapping with sparse runs, directory-entry name/path lookup), and **HFS / HFS+ / HFSX, APFS, UFS, ReFS** via whole-volume Known File Types raw file search (raw hits are listed as deleted entries and recovered through the same engine). Carving and fragment salvage also work on any detected filesystem (whole volume when no $Bitmap is available).
-- **Mandatory full-volume scan**: every scan always performs two passes — the filesystem metadata pass (NTFS $MFT, FAT/exFAT directory entries, Ext inodes; raw search for HFS/APFS/UFS/ReFS) and then a full cluster-by-cluster pass over the entire volume for Known File Types signatures (parallel 8 MiB chunks across up to 24 worker threads, 64-byte lookahead, chunk-local validation first). There is no option to skip the volume pass.
+- **Mandatory full-volume scan (no options)**: every scan always performs two passes — the filesystem metadata pass (NTFS $MFT, FAT/exFAT directory entries, Ext inodes; raw search for HFS/APFS/UFS/ReFS) and then a full cluster-by-cluster pass over the entire volume for Known File Types signatures. The volume pass runs in parallel 8 MiB chunks across up to 24 worker threads (thread-safe positional reads, 64-byte lookahead, chunk-local validation first, header-size validation in memory for BMP/RIFF/SQLite/7z). `$Bitmap` is always read for NTFS. Every validated hit is added to the result list with its cluster state (`Free (deleted candidate)` / `In use (existing)`) and can be recovered through the same engine; hits beyond the 2,000,000 entry cap are still counted and the truncation is reported in the log with both numbers. The scan has no options: the volume pass cannot be skipped or restricted.
 - **NTFS $MFT recovery** (`src/ntfs.rs`, `src/scan.rs`, `src/recover.rs`):
   - Reads the boot sector and walks the fragmented `$MFT` runlist itself (64-bit offsets, sector-aligned raw reads).
   - Parses `FILE` records with the update-sequence-array fixup, `$FILE_NAME` (Win32 / DOS namespace selection), unnamed `$DATA` (resident and non-resident), and `$ATTRIBUTE_LIST` extension records (runlists split across extension records are merged by start VCN).
@@ -62,7 +62,6 @@ Custom title bar with mascot icon, pill navigation, target volume selector, scan
 ```text
 Language=Japanese          # Japanese / English / ChineseSimp / ChineseTrad / French / Spanish
 OutDir=D:\recovered        # output folder for recovered files and fragments
-CheckBitmap=true           # read $Bitmap during a scan to show free / reused cluster state
 CarveFreeOnly=true         # restrict carving and salvage to free clusters
 CarveMaxMB=512             # maximum carved object size
 SalvageNeedle=flash_attn   # last salvage keyword
@@ -97,13 +96,16 @@ cargo test
 
 Runs unit tests (`ntfs.rs`, `i18n.rs`) and the end-to-end test (`tests/engine.rs`) over a synthetic NTFS image: scan, recover (non-resident, resident, erased, reused, `$ATTRIBUTE_LIST` split), carve, carve recover and fragment salvage (UTF-8 / UTF-16LE, repeated passes).
 
-Real-volume verification (elevated):
+Verification modes (all require elevation):
 
-```bat
-BurrowRecover.exe --probe D: C:\Temp\probe.txt
-```
+| Mode | Arguments | Purpose |
+| --- | --- | --- |
+| `--probe` | `<volume> [out-file]` | Full scan (metadata + whole volume) plus recovery of the largest deleted file with its survival report |
+| `--full-scan` | `<volume> [out-file]` | Full scan only; prints records, entries, raw hits (found / listed / in-use / truncated) and a progress line every 30 s |
+| `--deep-sample` | `<volume> <MiB> [out-file] [max-MiB]` | Benchmarks the whole-volume pass on the first `<MiB>` megabytes |
+| `--io-sample` | `<volume> <MiB> [out-file]` | Benchmarks raw sequential read throughput |
 
-Prints `admin=`, `scan_ok` (MFT records, deleted entries), `largest` deleted entry, and recovers the largest deleted non-resident file (no size limit) to `%TEMP%\dr_probe_out` with its cluster classification (data / 0xFF / 0x00, survival rate).
+Because the full-volume pass is mandatory, `--probe` on a 2 TB volume takes as long as a GUI scan.
 
 ---
 

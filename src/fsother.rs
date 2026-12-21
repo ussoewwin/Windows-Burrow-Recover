@@ -467,6 +467,7 @@ fn scan_fat(
     queue.push_back((root_data, prefix.clone(), 0));
     let mut scanned: u64 = 0;
     let mut rec_no: u64 = 0;
+    let mut truncated = false;
     while let Some((data, dir_path, depth)) = queue.pop_front() {
         if cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED.to_string());
@@ -509,6 +510,7 @@ fn scan_fat(
                 }
             }
             if entries.len() >= 500_000 {
+                truncated = true;
                 break;
             }
         }
@@ -525,6 +527,11 @@ fn scan_fat(
         total_records: scanned,
         scanned_records: scanned,
         volume_path: vol.path.clone(),
+        raw_found: 0,
+        raw_listed: 0,
+        raw_in_use: 0,
+        raw_truncated: false,
+        truncated,
     })
 }
 
@@ -752,6 +759,7 @@ fn scan_exfat(
     queue.push_back((root_data, prefix.clone(), 0));
     let mut scanned: u64 = 0;
     let mut rec_no: u64 = 0;
+    let mut truncated = false;
     while let Some((data, dir_path, depth)) = queue.pop_front() {
         if cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED.to_string());
@@ -794,6 +802,7 @@ fn scan_exfat(
                 }
             }
             if entries.len() >= 500_000 {
+                truncated = true;
                 break;
             }
         }
@@ -810,6 +819,11 @@ fn scan_exfat(
         total_records: scanned,
         scanned_records: scanned,
         volume_path: vol.path.clone(),
+        raw_found: 0,
+        raw_listed: 0,
+        raw_in_use: 0,
+        raw_truncated: false,
+        truncated,
     })
 }
 
@@ -1145,6 +1159,7 @@ fn scan_ext(
     // ---- pass 2: walk active directories for names / paths
     let mut names: HashMap<u32, (String, String)> = HashMap::new();
     let mut visited_dirs: HashSet<u32> = HashSet::new();
+    let mut truncated = false;
     let mut queue: VecDeque<(u32, String, u32)> = VecDeque::new();
     let prefix = drive_prefix(&vol.path);
     queue.push_back((2, prefix.clone(), 0));
@@ -1156,6 +1171,7 @@ fn scan_ext(
         }
         dir_budget += 1;
         if dir_budget > 500_000 || depth > 64 {
+            truncated = true;
             continue;
         }
         let Some(dino) = ext_read_inode(vol, &sb, dir_ino) else {
@@ -1212,6 +1228,7 @@ fn scan_ext(
     let mut entries: Vec<MftEntry> = Vec::new();
     for ino in &deleted {
         if entries.len() >= 500_000 {
+            truncated = true;
             break;
         }
         let is_dir = ino.ftype() == 0x4000;
@@ -1248,6 +1265,11 @@ fn scan_ext(
         total_records: inodes_scanned,
         scanned_records: inodes_scanned,
         volume_path: vol.path.clone(),
+        raw_found: 0,
+        raw_listed: 0,
+        raw_in_use: 0,
+        raw_truncated: false,
+        truncated,
     })
 }
 
@@ -1307,6 +1329,11 @@ fn scan_raw(
         total_records: total_units,
         scanned_records: total_units,
         volume_path: vol.path.clone(),
+        raw_found: hits.total_found,
+        raw_listed: hits.hits.len(),
+        raw_in_use: 0,
+        raw_truncated: hits.truncated,
+        truncated: false,
     })
 }
 
@@ -1327,17 +1354,53 @@ pub fn scan_other(
     match fs.kind {
         FsKind::Fat => {
             let mut sr = scan_fat(vol, fs, cancel, progress)?;
-            scan::append_full_volume_raw(vol, fs.unit_size.max(512), fs.volume_size, &mut sr.entries, cancel, progress)?;
+            let st = scan::append_full_volume_raw(
+                vol,
+                fs.unit_size.max(512),
+                fs.volume_size,
+                &mut sr.entries,
+                None,
+                cancel,
+                progress,
+            )?;
+            sr.raw_found = st.found;
+            sr.raw_listed = st.listed;
+            sr.raw_in_use = st.in_use;
+            sr.raw_truncated = st.truncated;
             Ok(sr)
         }
         FsKind::ExFat => {
             let mut sr = scan_exfat(vol, fs, cancel, progress)?;
-            scan::append_full_volume_raw(vol, fs.unit_size.max(512), fs.volume_size, &mut sr.entries, cancel, progress)?;
+            let st = scan::append_full_volume_raw(
+                vol,
+                fs.unit_size.max(512),
+                fs.volume_size,
+                &mut sr.entries,
+                None,
+                cancel,
+                progress,
+            )?;
+            sr.raw_found = st.found;
+            sr.raw_listed = st.listed;
+            sr.raw_in_use = st.in_use;
+            sr.raw_truncated = st.truncated;
             Ok(sr)
         }
         FsKind::Ext => {
             let mut sr = scan_ext(vol, fs, cancel, progress)?;
-            scan::append_full_volume_raw(vol, fs.unit_size.max(512), fs.volume_size, &mut sr.entries, cancel, progress)?;
+            let st = scan::append_full_volume_raw(
+                vol,
+                fs.unit_size.max(512),
+                fs.volume_size,
+                &mut sr.entries,
+                None,
+                cancel,
+                progress,
+            )?;
+            sr.raw_found = st.found;
+            sr.raw_listed = st.listed;
+            sr.raw_in_use = st.in_use;
+            sr.raw_truncated = st.truncated;
             Ok(sr)
         }
         FsKind::Hfs | FsKind::Apfs | FsKind::Ufs | FsKind::Refs => {

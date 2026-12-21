@@ -111,7 +111,6 @@ pub struct App {
     // ---- MFT scan
     scanning: bool,
     scan_cancel: Arc<AtomicBool>,
-    check_bitmap: bool,
     entries: Vec<MftEntry>,
     checked: Vec<bool>,
     filter: String,
@@ -360,6 +359,42 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+/// Case-insensitive ordering without allocating.
+fn cmp_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ia = a.chars().flat_map(|c| c.to_lowercase());
+    let mut ib = b.chars().flat_map(|c| c.to_lowercase());
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(x), Some(y)) => match x.cmp(&y) {
+                std::cmp::Ordering::Equal => continue,
+                o => return o,
+            },
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+        }
+    }
+}
+
+/// Case-insensitive substring test without allocating (`needle` must already
+/// be lowercase).
+fn contains_ci(hay: &str, needle: &[char]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let mut window: Vec<char> = Vec::with_capacity(needle.len());
+    for c in hay.chars().flat_map(|c| c.to_lowercase()) {
+        window.push(c);
+        if window.len() > needle.len() {
+            window.remove(0);
+        }
+        if window.len() == needle.len() && window[..] == *needle {
+            return true;
+        }
+    }
+    false
+}
+
 fn filter_matches(e: &crate::scan::MftEntry, f: &str) -> bool {
     if f.is_empty() {
         return true;
@@ -378,7 +413,8 @@ fn filter_matches(e: &crate::scan::MftEntry, f: &str) -> bool {
         }
         false
     } else {
-        e.name.to_lowercase().contains(f) || e.full_path.to_lowercase().contains(f)
+        let needle: Vec<char> = f.chars().collect();
+        contains_ci(&e.name, &needle) || contains_ci(&e.full_path, &needle)
     }
 }
 
@@ -413,10 +449,6 @@ impl App {
             .unwrap_or_else(default_out_dir);
         let preserve_tree = cfg
             .get("PreserveTree")
-            .map(|s| !s.eq_ignore_ascii_case("false"))
-            .unwrap_or(true);
-        let check_bitmap = cfg
-            .get("CheckBitmap")
             .map(|s| !s.eq_ignore_ascii_case("false"))
             .unwrap_or(true);
         let carve_free_only = cfg
@@ -461,7 +493,6 @@ impl App {
             prog_frac: 0.0,
             scanning: false,
             scan_cancel: Arc::new(AtomicBool::new(false)),
-            check_bitmap,
             entries: Vec::new(),
             checked: Vec::new(),
             filter: String::new(),
@@ -518,7 +549,6 @@ impl App {
             format!("Language={}", LANG_NAMES[self.lang]),
             format!("OutDir={}", self.out_dir),
             format!("PreserveTree={}", self.preserve_tree),
-            format!("CheckBitmap={}", self.check_bitmap),
             format!("CarveFreeOnly={}", self.carve_free_only),
             format!("CarveMaxMB={}", self.carve_max_mb),
             format!("SalvageNeedle={}", self.salvage_needle),
@@ -611,8 +641,8 @@ impl App {
             let ea = &self.entries[a];
             let eb = &self.entries[b];
             let ord = match key {
-                SortKey::Name => ea.name.to_lowercase().cmp(&eb.name.to_lowercase()),
-                SortKey::Path => ea.full_path.to_lowercase().cmp(&eb.full_path.to_lowercase()),
+                SortKey::Name => cmp_ci(&ea.name, &eb.name),
+                SortKey::Path => cmp_ci(&ea.full_path, &eb.full_path),
                 SortKey::Size => ea.size.cmp(&eb.size),
                 SortKey::Modified => ea.modified.cmp(&eb.modified),
                 SortKey::Record => ea.record_no.cmp(&eb.record_no),
@@ -641,9 +671,7 @@ impl App {
         self.status_text = self.prog_text.clone();
         self.scan_cancel = Arc::new(AtomicBool::new(false));
         let path = self.volume_path.clone();
-        let opts = ScanOptions {
-            check_bitmap: self.check_bitmap,
-        };
+        let opts = ScanOptions { check_bitmap: true };
         let cancel = self.scan_cancel.clone();
         let tx = self.tx.clone();
         let msg = tf(self.lang, "LogScanStart", &[Arg::from(path.as_str())]);
@@ -665,7 +693,7 @@ impl App {
             .filter(|(i, e)| {
                 self.checked.get(*i).copied().unwrap_or(false)
                     && !e.is_dir
-                    && (e.resident || !e.runs.is_empty())
+                    && (e.resident || !e.runs.is_empty() || e.byte_start.is_some())
             })
             .count()
     }
@@ -681,7 +709,7 @@ impl App {
             .filter(|(i, e)| {
                 self.checked.get(*i).copied().unwrap_or(false)
                     && !e.is_dir
-                    && (e.resident || !e.runs.is_empty())
+                    && (e.resident || !e.runs.is_empty() || e.byte_start.is_some())
             })
             .map(|(_, e)| e.clone())
             .collect();
@@ -1000,9 +1028,15 @@ impl App {
                             total_records,
                             scanned_records,
                             volume_path,
+                            raw_found,
+                            raw_listed,
+                            raw_in_use,
+                            raw_truncated,
+                            truncated,
                         } = sr;
                         let resident =
                             entries.iter().filter(|e| e.resident && !e.is_dir).count();
+                        let fs_entries = entries.len().saturating_sub(raw_listed);
                         self.log(tf(
                             lang,
                             "LogScanDone",
@@ -1010,10 +1044,29 @@ impl App {
                                 Arg::from(volume_path.as_str()),
                                 Arg::from(scanned_records),
                                 Arg::from(total_records),
-                                Arg::from(entries.len()),
+                                Arg::from(fs_entries),
                                 Arg::from(resident),
                             ],
                         ));
+                        self.log(tf(
+                            lang,
+                            "LogRawScan",
+                            &[
+                                Arg::from(raw_found),
+                                Arg::from(raw_listed),
+                                Arg::from(raw_in_use),
+                            ],
+                        ));
+                        if raw_truncated {
+                            self.log(tf(
+                                lang,
+                                "LogRawTruncated",
+                                &[Arg::from(crate::carve::MAX_CARVE_HITS), Arg::from(raw_found)],
+                            ));
+                        }
+                        if truncated {
+                            self.log(t(lang, "LogFsTruncated"));
+                        }
                         self.entries = entries;
                         self.checked = vec![false; self.entries.len()];
                         self.total_records = total_records;
@@ -1178,6 +1231,16 @@ impl App {
                             "LogSalvageDone",
                             &[Arg::from(sr.saved.len()), Arg::from(total)],
                         ));
+                        if sr.skipped > 0 {
+                            self.log(tf(
+                                lang,
+                                "LogSalvageSkipped",
+                                &[
+                                    Arg::from(sr.skipped),
+                                    Arg::from(crate::salvage::MAX_SALVAGE_SAVED),
+                                ],
+                            ));
+                        }
                     }
                     Err(e) => {
                         if e == scan::CANCELLED {
@@ -1503,7 +1566,6 @@ impl App {
             {
                 self.scan_cancel.store(true, Ordering::Relaxed);
             }
-            ui.checkbox(&mut self.check_bitmap, t(lang, "CheckBitmap"));
             ui.separator();
             ui.label(RichText::new(t(lang, "Filter")).color(C_TEXT2));
             let resp = ui.add(
@@ -1697,7 +1759,7 @@ impl App {
         if idx >= self.entries.len() {
             return;
         }
-        let (name, path, size, modified, is_dir, resident, runs_empty, clusters_free, rec_no) = {
+        let (name, path, size, modified, is_dir, resident, runs_empty, clusters_free, rec_no, raw) = {
             let e = &self.entries[idx];
             (
                 e.name.clone(),
@@ -1709,6 +1771,7 @@ impl App {
                 e.runs.is_empty(),
                 e.clusters_free,
                 e.record_no,
+                e.byte_start.is_some(),
             )
         };
         let lang = self.lang;
@@ -1774,6 +1837,12 @@ impl App {
                     ui.set_min_size(egui::vec2(COL_STATE, 18.0));
                     let (txt, col) = if is_dir {
                         (t(lang, "StateFolder"), C_TEXT3)
+                    } else if raw {
+                        match clusters_free {
+                            Some(true) => (t(lang, "StateRawFree"), C_GREEN),
+                            Some(false) => (t(lang, "StateRawUsed"), C_AMBER),
+                            None => (t(lang, "StateUnknown"), C_TEXT2),
+                        }
                     } else if resident {
                         (t(lang, "StateResident"), C_GREEN)
                     } else if runs_empty {
@@ -1876,6 +1945,12 @@ impl App {
                         t(lang, "DetailData"),
                         if e.resident {
                             tf(lang, "DetailResident", &[Arg::from(e.resident_data.len())])
+                        } else if let Some(bs) = e.byte_start {
+                            tf(
+                                lang,
+                                "DetailRawRange",
+                                &[Arg::from(format!("{:#X}", bs)), Arg::from(e.byte_len)],
+                            )
                         } else if e.runs.is_empty() {
                             t(lang, "DetailNoRuns").to_string()
                         } else {
@@ -1885,10 +1960,18 @@ impl App {
                     row(
                         ui,
                         t(lang, "DetailClusters"),
-                        match e.clusters_free {
-                            Some(true) => t(lang, "DetailClustersFree").to_string(),
-                            Some(false) => t(lang, "DetailClustersReused").to_string(),
-                            None => t(lang, "DetailUnknown").to_string(),
+                        if e.byte_start.is_some() {
+                            match e.clusters_free {
+                                Some(true) => t(lang, "StateRawFree").to_string(),
+                                Some(false) => t(lang, "StateRawUsed").to_string(),
+                                None => t(lang, "DetailUnknown").to_string(),
+                            }
+                        } else {
+                            match e.clusters_free {
+                                Some(true) => t(lang, "DetailClustersFree").to_string(),
+                                Some(false) => t(lang, "DetailClustersReused").to_string(),
+                                None => t(lang, "DetailUnknown").to_string(),
+                            }
                         },
                     );
                     let mut fl: Vec<String> = Vec::new();
@@ -2253,9 +2336,6 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.label(RichText::new(t(lang, "SetDefaults")).strong().color(C_TEXT));
                 ui.horizontal(|ui| {
-                    if ui.checkbox(&mut self.check_bitmap, t(lang, "CheckBitmap")).changed() {
-                        changed = true;
-                    }
                     if ui
                         .checkbox(&mut self.carve_free_only, t(lang, "CarveFreeOnly"))
                         .changed()
@@ -2263,11 +2343,6 @@ impl App {
                         changed = true;
                     }
                 });
-                ui.label(
-                    RichText::new(t(lang, "SetCheckBitmapHint"))
-                        .color(C_TEXT2)
-                        .size(11.0),
-                );
                 ui.label(
                     RichText::new(t(lang, "SetCarveFreeHint"))
                         .color(C_TEXT2)

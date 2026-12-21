@@ -21,7 +21,10 @@ use crate::recover::{unique_path, RecoverProgress, RecoveredFile, RecoverReport}
 use crate::scan::{read_bitmap, read_mft_runlist, CANCELLED};
 use crate::volume::Volume;
 
-pub const MAX_CARVE_HITS: usize = 4000;
+/// Maximum number of raw hits kept in memory for one carve pass. Hits beyond
+/// this limit are still counted (`CarveResult::total_found`) and reported as
+/// truncated, never silently dropped.
+pub const MAX_CARVE_HITS: usize = 2_000_000;
 
 const SIG_ZIP: &[u8] = b"PK\x03\x04";
 const SIG_EOCD: &[u8] = b"PK\x05\x06";
@@ -85,6 +88,10 @@ pub struct CarveProgress {
 pub struct CarveResult {
     pub hits: Vec<CarveHit>,
     pub scanned_bytes: u64,
+    /// Every validated hit found, including those not kept because of the cap.
+    pub total_found: usize,
+    /// True when `total_found > hits.len()` (cap reached).
+    pub truncated: bool,
 }
 
 /// All runs of clusters whose $Bitmap bit is 0 (free).
@@ -636,14 +643,10 @@ fn fast_precheck(kind: Kind, s: &[u8]) -> bool {
             true
         }
         Kind::Png => s.len() >= 16 && &s[12..16] == b"IHDR",
-        Kind::Jpg => {
-            s.len() >= 5
-                && s[3] == 0xFF
-                && matches!(
-                    s[4],
-                    0xE0..=0xEF | 0xDB | 0xC0..=0xCF | 0xDD | 0xFE | 0xDA
-                )
-        }
+        // The 3-byte SOI+marker signature (FF D8 FF) is already specific; the
+        // following byte is any JPEG marker (E0-EF APPn, DB DQT, C0-CF SOFn,
+        // DD DRI, FE COM, DA SOS), so no further filtering is applied.
+        Kind::Jpg => s.len() >= 4,
         Kind::Pdf => s.len() >= 6 && s[5].is_ascii_digit(),
         Kind::Riff => s.len() >= 12 && matches!(&s[8..12], b"WAVE" | b"AVI " | b"WEBP"),
         Kind::Mp4 => s.len() >= 12,
@@ -799,6 +802,8 @@ pub fn carve_runs(
         return Ok(CarveResult {
             hits: Vec::new(),
             scanned_bytes: 0,
+            total_found: 0,
+            truncated: false,
         });
     }
     let threads = std::thread::available_parallelism()
@@ -810,6 +815,7 @@ pub fn carve_runs(
     let next_idx = AtomicUsize::new(0);
     let done_bytes = AtomicU64::new(0);
     let found_count = AtomicUsize::new(0);
+    let recorded_count = AtomicUsize::new(0);
     let finished = AtomicUsize::new(0);
 
     let results: Vec<Result<Vec<CarveHit>, String>> = std::thread::scope(|scope| {
@@ -861,8 +867,12 @@ pub fn carve_runs(
                         if local_hits.len() < MAX_CARVE_HITS {
                             for (i, finder) in finders.iter().enumerate() {
                                 let kind = sigs[i].1;
+                                // An MP4/MOV/HEIC file starts 4 bytes before its
+                                // `ftyp` signature, so signatures within the first
+                                // 4 bytes after this chunk belong to it too.
+                                let own_end = if kind == Kind::Mp4 { len + 4 } else { len };
                                 for p in finder.find_iter(buf) {
-                                    if p as u64 >= len {
+                                    if p as u64 >= own_end {
                                         break;
                                     }
                                     if local_hits.len() >= MAX_CARVE_HITS {
@@ -910,10 +920,22 @@ pub fn carve_runs(
                                         }
                                     };
                                     if let Some((kid, ext, start, size)) = valid {
-                                        let before = local_hits.len();
-                                        push_hit(&mut local_hits, &mut seen, kid, ext, start, size);
-                                        if local_hits.len() > before {
-                                            found_count.fetch_add(1, Ordering::Relaxed);
+                                        found_count.fetch_add(1, Ordering::Relaxed);
+                                        let slot = recorded_count.fetch_add(1, Ordering::Relaxed);
+                                        if slot < MAX_CARVE_HITS {
+                                            let before = local_hits.len();
+                                            push_hit(
+                                                &mut local_hits,
+                                                &mut seen,
+                                                kid,
+                                                ext,
+                                                start,
+                                                size,
+                                            );
+                                            if local_hits.len() > before {
+                                                recorded_count
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                            }
                                         }
                                     }
                                 }
@@ -957,14 +979,18 @@ pub fn carve_runs(
         }
     }
     dedup.truncate(MAX_CARVE_HITS);
+    let total_found = found_count.load(Ordering::Relaxed).max(dedup.len());
+    let truncated = total_found > dedup.len();
     progress(CarveProgress {
         done: total_bytes,
         total: total_bytes,
-        found: dedup.len(),
+        found: total_found,
     });
     Ok(CarveResult {
         hits: dedup,
         scanned_bytes: total_bytes,
+        total_found,
+        truncated,
     })
 }
 

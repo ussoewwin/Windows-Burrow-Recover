@@ -232,6 +232,92 @@ fn run_deep_sample(args: &[String]) -> i32 {
     0
 }
 
+fn run_full_scan(args: &[String]) -> i32 {
+    use burrowrecover::fsdetect;
+    use burrowrecover::scan::{self, ScanOptions};
+    use std::cell::Cell;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
+    fn emit(lines: &mut Vec<String>, s: String) {
+        println!("{}", s);
+        lines.push(s);
+    }
+
+    let vol_path = args.get(2).cloned().unwrap_or_else(|| "D:".to_string());
+    let out_file = args.get(3).cloned();
+    let mut lines: Vec<String> = Vec::new();
+    let (fs_name, vol_bytes) = match fsdetect::open_any(&vol_path) {
+        Ok((_, fs)) => (fs.name.to_string(), fs.volume_size),
+        Err(e) => {
+            emit(&mut lines, format!("full_scan_open_err {}", e));
+            if let Some(path) = out_file {
+                let _ = std::fs::write(path, lines.join("\r\n") + "\r\n");
+            }
+            return 1;
+        }
+    };
+    let cancel = AtomicBool::new(false);
+    let opts = ScanOptions { check_bitmap: true };
+    let t0 = Instant::now();
+    let last = Cell::new(Instant::now());
+    let res = scan::scan_volume(&vol_path, &opts, &cancel, &|p| {
+        if last.get().elapsed().as_secs() >= 30 {
+            println!(
+                "progress stage={} done={} total={} found={}",
+                p.stage, p.done, p.total, p.found
+            );
+            last.set(Instant::now());
+        }
+    });
+    let el = t0.elapsed().as_secs_f64();
+    let code = match res {
+        Ok(sr) => {
+            let fs_entries = sr.entries.len().saturating_sub(sr.raw_listed);
+            let gb = vol_bytes as f64 / 1e9;
+            let gbs = gb / el.max(1e-9);
+            emit(
+                &mut lines,
+                format!(
+                    "full_scan fs={} volume_bytes={} volume_gb={:.1} elapsed={:.1}s speed={:.2} GB/s",
+                    fs_name, vol_bytes, gb, el, gbs
+                ),
+            );
+            emit(
+                &mut lines,
+                format!(
+                    "records total={} scanned={}",
+                    sr.total_records, sr.scanned_records
+                ),
+            );
+            emit(
+                &mut lines,
+                format!(
+                    "fs_entries={} entries_total={}",
+                    fs_entries,
+                    sr.entries.len()
+                ),
+            );
+            emit(
+                &mut lines,
+                format!(
+                    "raw_found={} raw_listed={} raw_in_use={} raw_truncated={} fs_truncated={}",
+                    sr.raw_found, sr.raw_listed, sr.raw_in_use, sr.raw_truncated, sr.truncated
+                ),
+            );
+            0
+        }
+        Err(e) => {
+            emit(&mut lines, format!("full_scan_err {}", e));
+            1
+        }
+    };
+    if let Some(path) = out_file {
+        let _ = std::fs::write(path, lines.join("\r\n") + "\r\n");
+    }
+    code
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() > 1 && args[1] == "--probe" {
@@ -242,6 +328,9 @@ fn main() -> eframe::Result<()> {
     }
     if args.len() > 1 && args[1] == "--deep-sample" {
         std::process::exit(run_deep_sample(&args));
+    }
+    if args.len() > 1 && args[1] == "--full-scan" {
+        std::process::exit(run_full_scan(&args));
     }
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("BurrowRecover")
