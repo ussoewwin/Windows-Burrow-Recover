@@ -316,7 +316,7 @@ fn run_full_scan(args: &[String]) -> i32 {
             emit(
                 &log,
                 format!(
-                    "raw_found={} raw_listed={} raw_in_use={} raw_truncated={} fs_truncated={}",
+                    "raw_validated_free={} raw_listed={} raw_in_use_signatures={} raw_truncated={} fs_truncated={}",
                     sr.raw_found, sr.raw_listed, sr.raw_in_use, sr.raw_truncated, sr.truncated
                 ),
             );

@@ -580,7 +580,7 @@ fn synthetic_ntfs_scan_recover_carve() {
     assert!(res.entries.len() > 6);
     // Raw pass statistics and $Bitmap classification: the hit in used cluster
     // 30 is counted but not listed (it belongs to an existing file).
-    assert_eq!(res.raw_found, res.raw_listed + res.raw_in_use, "no truncation expected");
+    assert_eq!(res.raw_found, res.raw_listed, "no truncation expected");
     assert!(!res.raw_truncated);
     assert_eq!(res.raw_in_use, 1, "only the PNG in used cluster 30 is in use");
     assert!(
@@ -1023,9 +1023,96 @@ fn parallel_carve_across_chunk_boundaries() {
         assert_eq!(h.size, *expected, "{} size at {:#X}", kind, off);
     }
     assert_eq!(res.scanned_bytes, total as u64);
-    assert_eq!(res.total_found, res.hits.len() + res.in_use, "no truncation expected");
+    assert_eq!(res.total_found, res.hits.len(), "no truncation expected");
     assert_eq!(res.in_use, 0);
     assert!(!res.truncated);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+// ------------------------------------------- forward terminator search cache
+
+fn t_zip_local_header() -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::new();
+    v.extend_from_slice(b"PK\x03\x04");
+    v.extend_from_slice(&20u16.to_le_bytes());
+    v.extend_from_slice(&0u16.to_le_bytes());
+    v.extend_from_slice(&0u16.to_le_bytes());
+    v.extend_from_slice(&0u16.to_le_bytes());
+    v.extend_from_slice(&0u16.to_le_bytes());
+    v.extend_from_slice(&0u32.to_le_bytes());
+    v.extend_from_slice(&0u32.to_le_bytes());
+    v.extend_from_slice(&0u32.to_le_bytes());
+    v.extend_from_slice(&5u16.to_le_bytes());
+    v.extend_from_slice(&0u16.to_le_bytes());
+    v.extend_from_slice(b"a.txt");
+    assert_eq!(v.len(), 35);
+    v
+}
+
+#[test]
+fn terminator_cache_reads_forward_region_once() {
+    use burrowrecover::carve;
+    use burrowrecover::volume::Volume;
+    use std::time::Instant;
+
+    let dir = std::env::temp_dir().join(format!("wdr_termcache_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img_path = dir.join("cache.img");
+    let mb = 1024 * 1024usize;
+    let total = 48 * mb;
+    let mut img = vec![0u8; total];
+
+    // 6000 ZIP local headers inside the first 8 MiB chunk and a single EOCD at
+    // 44 MiB. Every header needs the same forward search for the EOCD; with the
+    // per-worker terminator cache that region is read once (about 36 MiB)
+    // instead of once per header (about 216 GiB).
+    let n_sigs = 6000usize;
+    let step = (8 * mb - 8192) / n_sigs;
+    let hdr = t_zip_local_header();
+    let mut starts: Vec<usize> = Vec::with_capacity(n_sigs);
+    for i in 0..n_sigs {
+        let off = 4096 + i * step;
+        img[off..off + hdr.len()].copy_from_slice(&hdr);
+        starts.push(off);
+    }
+    let eocd_off = 44 * mb;
+    img[eocd_off..eocd_off + 4].copy_from_slice(b"PK\x05\x06");
+    std::fs::write(&img_path, &img).unwrap();
+
+    let vol = Volume::open(img_path.to_str().unwrap()).unwrap();
+    let cancel = AtomicBool::new(false);
+    let t0 = Instant::now();
+    let res = carve::carve_runs(
+        &vol,
+        4096,
+        &[(0u64, (total / 4096) as u64)],
+        512 * 1024 * 1024,
+        None,
+        &cancel,
+        &|_| {},
+    )
+    .expect("carve ok");
+    let elapsed = t0.elapsed();
+
+    assert_eq!(res.hits.len(), n_sigs, "every local header must be validated");
+    for off in &starts {
+        let h = res
+            .hits
+            .iter()
+            .find(|h| h.kind == "zip" && h.start == *off as u64)
+            .unwrap_or_else(|| panic!("missing zip hit at {:#X}", off));
+        assert_eq!(h.size, (eocd_off + 22 - off) as u64);
+    }
+    assert_eq!(res.total_found, n_sigs);
+    assert!(!res.truncated);
+    assert!(
+        elapsed.as_secs() < 30,
+        "forward search was not cached: {:?}",
+        elapsed
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -90,9 +90,10 @@ pub struct CarveResult {
     pub scanned_bytes: u64,
     /// Every validated hit found, including those not kept because of the cap.
     pub total_found: usize,
-    /// True when `total_found > hits.len() + in_use` (cap reached).
+    /// True when `total_found > hits.len()` (cap reached).
     pub truncated: bool,
-    /// Hits whose start cluster is in use ($Bitmap) and were therefore not kept.
+    /// Signature matches whose start cluster is in use ($Bitmap): counted,
+    /// not validated and not kept.
     pub in_use: usize,
 }
 
@@ -145,50 +146,221 @@ fn read_n(vol: &Volume, abs: u64, n: usize) -> Option<Vec<u8>> {
     Some(b)
 }
 
-fn find_forward(
-    vol: &Volume,
-    from: u64,
-    max_len: u64,
-    needle: &[u8],
-    cancel: &AtomicBool,
-) -> Option<u64> {
-    if needle.is_empty() {
-        return None;
+/// Positions remembered per terminator signature before the cache stops
+/// recording (the search itself keeps working, only caching is skipped).
+const TERM_POS_CAP: usize = 4_000_000;
+
+/// Cached forward search for one terminator signature, shared by every chunk a
+/// worker thread processes.
+///
+/// * Inside the current chunk the terminator positions are indexed once (a
+///   single pass over the chunk) and every candidate signature then answers by
+///   binary search instead of re-scanning up to 8 MiB.
+/// * Beyond the chunk the byte ranges already read from the volume and the
+///   terminator positions inside them are remembered, so a region is read at
+///   most once per worker no matter how many candidate signatures fall into it
+///   (a multi-gigabyte archive holds thousands of local headers, and each one
+///   used to re-read up to `max_size` bytes looking for the end record).
+struct TermIndex {
+    needle: &'static [u8],
+    /// Current chunk: absolute range and sorted terminator positions in it.
+    chunk_abs: u64,
+    chunk_end: u64,
+    chunk_pos: Vec<u64>,
+    chunk_ready: bool,
+    /// Sorted, non-overlapping, merged `[start, end)` byte ranges read from the
+    /// volume beyond the chunk.
+    ranges: Vec<(u64, u64)>,
+    /// Sorted absolute positions of `needle` inside `ranges`.
+    pos: Vec<u64>,
+}
+
+impl TermIndex {
+    fn new(needle: &'static [u8]) -> Self {
+        TermIndex {
+            needle,
+            chunk_abs: 0,
+            chunk_end: 0,
+            chunk_pos: Vec::new(),
+            chunk_ready: false,
+            ranges: Vec::new(),
+            pos: Vec::new(),
+        }
     }
-    let volume_end = if vol.size > 0 { vol.size } else { u64::MAX };
-    let limit = from.saturating_add(max_len).min(volume_end);
-    let chunk = 4 * 1024 * 1024u64;
-    let mut pos = from;
-    let mut tail: Vec<u8> = Vec::new();
-    while pos < limit {
-        if cancel.load(Ordering::Relaxed) {
+
+    /// Start of a new chunk task (the in-chunk index is rebuilt lazily).
+    fn set_chunk(&mut self, chunk_abs: u64, chunk_end: u64) {
+        self.chunk_abs = chunk_abs;
+        self.chunk_end = chunk_end;
+        self.chunk_pos.clear();
+        self.chunk_ready = false;
+    }
+
+    /// First occurrence of the needle starting at or after `from` and before
+    /// `limit` (same result as a plain forward scan).
+    fn find(
+        &mut self,
+        vol: &Volume,
+        from: u64,
+        limit: u64,
+        cancel: &AtomicBool,
+        chunk: &[u8],
+    ) -> Option<u64> {
+        if from >= limit {
             return None;
         }
-        let n = chunk.min(limit - pos) as usize;
-        let mut buf = vec![0u8; n];
-        let got = vol.read_at(pos, &mut buf).ok()?;
-        buf.truncate(got);
-        let base = pos.saturating_sub(tail.len() as u64);
-        let mut combined = Vec::with_capacity(tail.len() + buf.len());
-        combined.extend_from_slice(&tail);
-        combined.extend_from_slice(&buf);
-        for p in memmem::find_iter(&combined, needle) {
-            let abs = base + p as u64;
-            if abs >= from && abs < pos + got as u64 {
-                return Some(abs);
+        let n = self.needle.len() as u64;
+        let mut q = from;
+        if q >= self.chunk_abs && q < self.chunk_end {
+            if !self.chunk_ready {
+                self.chunk_pos = memmem::find_iter(chunk, self.needle)
+                    .map(|p| self.chunk_abs + p as u64)
+                    .collect();
+                self.chunk_ready = true;
+            }
+            let j = self.chunk_pos.partition_point(|&p| p < q);
+            if j < self.chunk_pos.len() {
+                return if self.chunk_pos[j] < limit {
+                    Some(self.chunk_pos[j])
+                } else {
+                    None
+                };
+            }
+            // Not in the chunk: continue just before its end so a terminator
+            // straddling the chunk boundary is still found.
+            q = self.chunk_end.saturating_sub(n - 1).max(q);
+            if q >= limit {
+                return None;
             }
         }
-        if got == 0 {
-            break;
+        // Walk the ranges already read; only the part beyond them is read.
+        loop {
+            let i = self.ranges.partition_point(|r| r.0 <= q);
+            if i == 0 {
+                break;
+            }
+            let (_, e) = self.ranges[i - 1];
+            if q >= e {
+                break;
+            }
+            let j = self.pos.partition_point(|&p| p < q);
+            if j < self.pos.len() && self.pos[j] < e {
+                return if self.pos[j] < limit {
+                    Some(self.pos[j])
+                } else {
+                    None
+                };
+            }
+            if e >= limit {
+                return None;
+            }
+            q = e;
         }
-        let keep = (needle.len() - 1).min(combined.len());
-        tail = combined[combined.len() - keep..].to_vec();
-        pos += got as u64;
-        if got < n {
-            break;
+        self.scan(vol, q, limit, cancel)
+    }
+
+    fn scan(
+        &mut self,
+        vol: &Volume,
+        from: u64,
+        limit: u64,
+        cancel: &AtomicBool,
+    ) -> Option<u64> {
+        let n = self.needle.len() as u64;
+        let block = 4 * 1024 * 1024u64;
+        let caching = self.pos.len() < TERM_POS_CAP;
+        let mut pos = from;
+        let mut tail: Vec<u8> = Vec::new();
+        let mut first: Option<u64> = None;
+        while pos < limit {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let want = block.min(limit - pos) as usize;
+            let mut buf = vec![0u8; want];
+            let got = vol.read_at(pos, &mut buf).ok()?;
+            buf.truncate(got);
+            if got == 0 {
+                break;
+            }
+            let base = pos.saturating_sub(tail.len() as u64);
+            let mut combined = Vec::with_capacity(tail.len() + buf.len());
+            combined.extend_from_slice(&tail);
+            combined.extend_from_slice(&buf);
+            let read_end = pos + got as u64;
+            for p in memmem::find_iter(&combined, self.needle) {
+                let abs = base + p as u64;
+                if abs < from || abs + n > read_end {
+                    continue;
+                }
+                if caching {
+                    if let Err(k) = self.pos.binary_search(&abs) {
+                        self.pos.insert(k, abs);
+                    }
+                }
+                if first.map_or(true, |f| abs < f) {
+                    first = Some(abs);
+                }
+            }
+            if caching {
+                self.add_range(from, read_end);
+            }
+            let keep = ((n - 1) as usize).min(combined.len());
+            tail = combined[combined.len() - keep..].to_vec();
+            pos = read_end;
+            if let Some(f) = first {
+                return Some(f);
+            }
+            if got < want {
+                break;
+            }
+        }
+        None
+    }
+
+    fn add_range(&mut self, s: u64, e: u64) {
+        if e <= s {
+            return;
+        }
+        // Touching ranges are merged as well, so the list stays compact.
+        // first range whose end is at or after `s`
+        let lo = self.ranges.partition_point(|r| r.1 < s);
+        // first range whose start is after `e`
+        let hi = self.ranges.partition_point(|r| r.0 <= e);
+        if lo < hi {
+            let ns = s.min(self.ranges[lo].0);
+            let ne = e.max(self.ranges[hi - 1].1);
+            self.ranges.splice(lo..hi, std::iter::once((ns, ne)));
+        } else {
+            self.ranges.insert(lo, (s, e));
         }
     }
-    None
+}
+
+/// One terminator index per signature kind, owned by a worker thread.
+struct TermCache {
+    eocd: TermIndex,
+    iend: TermIndex,
+    eoi: TermIndex,
+    pdf_eof: TermIndex,
+}
+
+impl TermCache {
+    fn new() -> Self {
+        TermCache {
+            eocd: TermIndex::new(SIG_EOCD),
+            iend: TermIndex::new(b"IEND"),
+            eoi: TermIndex::new(&[0xFF, 0xD9]),
+            pdf_eof: TermIndex::new(b"%%EOF"),
+        }
+    }
+
+    fn set_chunk(&mut self, chunk_abs: u64, chunk_end: u64) {
+        self.eocd.set_chunk(chunk_abs, chunk_end);
+        self.iend.set_chunk(chunk_abs, chunk_end);
+        self.eoi.set_chunk(chunk_abs, chunk_end);
+        self.pdf_eof.set_chunk(chunk_abs, chunk_end);
+    }
 }
 
 fn read_at_ctx(
@@ -211,33 +383,18 @@ fn find_forward_ctx(
     vol: &Volume,
     from: u64,
     max_len: u64,
-    needle: &[u8],
     cancel: &AtomicBool,
     chunk: &[u8],
     chunk_abs: u64,
+    cache: &mut TermIndex,
 ) -> Option<u64> {
-    if needle.is_empty() {
-        return None;
-    }
     let volume_end = if vol.size > 0 { vol.size } else { u64::MAX };
     let limit = from.saturating_add(max_len).min(volume_end);
-    let chunk_end = chunk_abs.saturating_add(chunk.len() as u64);
-    if from >= chunk_abs && from < chunk_end {
-        let rel = (from - chunk_abs) as usize;
-        if let Some(p) = memmem::find(&chunk[rel..], needle) {
-            let abs = from + p as u64;
-            if abs <= limit && abs + needle.len() as u64 <= chunk_end.min(limit) {
-                return Some(abs);
-            }
-        }
-        let next_start = chunk_end.saturating_sub((needle.len() as u64).saturating_sub(1));
-        let start = next_start.max(from);
-        if start >= limit {
-            return None;
-        }
-        return find_forward(vol, start, limit - start, needle, cancel);
+    if cache.chunk_abs != chunk_abs {
+        // Defensive: a caller that did not announce its chunk.
+        cache.set_chunk(chunk_abs, chunk_abs + chunk.len() as u64);
     }
-    find_forward(vol, from, max_len, needle, cancel)
+    cache.find(vol, from, limit, cancel, chunk)
 }
 
 fn zip_size(
@@ -247,6 +404,7 @@ fn zip_size(
     cancel: &AtomicBool,
     chunk: &[u8],
     chunk_abs: u64,
+    terms: &mut TermCache,
 ) -> Option<u64> {
     let h = read_at_ctx(vol, abs, 30, chunk, chunk_abs)?;
     let version = u16::from_le_bytes([h[4], h[5]]);
@@ -256,7 +414,15 @@ fn zip_size(
     if version > 100 || method > 99 || fnlen == 0 || fnlen > 1024 || extralen > 4096 {
         return None;
     }
-    let eocd = find_forward_ctx(vol, abs + 4, max_size, SIG_EOCD, cancel, chunk, chunk_abs)?;
+    let eocd = find_forward_ctx(
+        vol,
+        abs + 4,
+        max_size,
+        cancel,
+        chunk,
+        chunk_abs,
+        &mut terms.eocd,
+    )?;
     if eocd <= abs {
         return None;
     }
@@ -279,12 +445,21 @@ fn png_size(
     cancel: &AtomicBool,
     chunk: &[u8],
     chunk_abs: u64,
+    terms: &mut TermCache,
 ) -> Option<u64> {
     let h = read_at_ctx(vol, abs, 33, chunk, chunk_abs)?;
     if &h[12..16] != b"IHDR" {
         return None;
     }
-    let iend = find_forward_ctx(vol, abs + 8, max_size, b"IEND", cancel, chunk, chunk_abs)?;
+    let iend = find_forward_ctx(
+        vol,
+        abs + 8,
+        max_size,
+        cancel,
+        chunk,
+        chunk_abs,
+        &mut terms.iend,
+    )?;
     let end = iend.checked_add(8)?;
     if end <= abs || end - abs > max_size {
         return None;
@@ -299,15 +474,16 @@ fn jpg_size(
     cancel: &AtomicBool,
     chunk: &[u8],
     chunk_abs: u64,
+    terms: &mut TermCache,
 ) -> Option<u64> {
     let e = find_forward_ctx(
         vol,
         abs + 3,
         max_size,
-        &[0xFF, 0xD9],
         cancel,
         chunk,
         chunk_abs,
+        &mut terms.eoi,
     )?;
     let end = e.checked_add(2)?;
     if end <= abs || end - abs < 4 || end - abs > max_size {
@@ -323,12 +499,21 @@ fn pdf_size(
     cancel: &AtomicBool,
     chunk: &[u8],
     chunk_abs: u64,
+    terms: &mut TermCache,
 ) -> Option<u64> {
     let v = read_at_ctx(vol, abs + 5, 1, chunk, chunk_abs)?;
     if !v[0].is_ascii_digit() {
         return None;
     }
-    let e = find_forward_ctx(vol, abs + 5, max_size, b"%%EOF", cancel, chunk, chunk_abs)?;
+    let e = find_forward_ctx(
+        vol,
+        abs + 5,
+        max_size,
+        cancel,
+        chunk,
+        chunk_abs,
+        &mut terms.pdf_eof,
+    )?;
     let mut end = e.checked_add(5)?;
     if let Some(b1) = read_at_ctx(vol, end, 1, chunk, chunk_abs) {
         if b1[0] == b'\r' {
@@ -582,15 +767,16 @@ fn validate(
     cancel: &AtomicBool,
     chunk: &[u8],
     chunk_abs: u64,
+    terms: &mut TermCache,
 ) -> Option<(&'static str, &'static str, u64, u64)> {
     match kind {
-        Kind::Zip => zip_size(vol, abs, max_size, cancel, chunk, chunk_abs)
+        Kind::Zip => zip_size(vol, abs, max_size, cancel, chunk, chunk_abs, terms)
             .map(|s| ("zip", "zip", abs, s)),
-        Kind::Png => png_size(vol, abs, max_size, cancel, chunk, chunk_abs)
+        Kind::Png => png_size(vol, abs, max_size, cancel, chunk, chunk_abs, terms)
             .map(|s| ("png", "png", abs, s)),
-        Kind::Jpg => jpg_size(vol, abs, max_size, cancel, chunk, chunk_abs)
+        Kind::Jpg => jpg_size(vol, abs, max_size, cancel, chunk, chunk_abs, terms)
             .map(|s| ("jpg", "jpg", abs, s)),
-        Kind::Pdf => pdf_size(vol, abs, max_size, cancel, chunk, chunk_abs)
+        Kind::Pdf => pdf_size(vol, abs, max_size, cancel, chunk, chunk_abs, terms)
             .map(|s| ("pdf", "pdf", abs, s)),
         Kind::SevenZ => sevenz_size(vol, abs, max_size).map(|s| ("7z", "7z", abs, s)),
         Kind::Bmp => bmp_size(vol, abs, max_size).map(|s| ("bmp", "bmp", abs, s)),
@@ -843,6 +1029,7 @@ pub fn carve_runs(
                 let finders: Vec<Finder> = sigs.iter().map(|(n, _)| Finder::new(n)).collect();
                 let mut local_hits: Vec<CarveHit> = Vec::new();
                 let mut seen: HashSet<(u64, &'static str)> = HashSet::new();
+                let mut terms = TermCache::new();
                 let vol_size = vol.size;
                 let result = (|| -> Result<(), String> {
                     loop {
@@ -869,6 +1056,7 @@ pub fn carve_runs(
                             ));
                         }
                         let buf = &buf[..got];
+                        terms.set_chunk(abs_start, abs_start + got as u64);
                         if local_hits.len() < MAX_CARVE_HITS {
                             for (i, finder) in finders.iter().enumerate() {
                                 let kind = sigs[i].1;
@@ -909,6 +1097,15 @@ pub fn carve_runs(
                                     if seen.contains(&(key_start, kind.id())) {
                                         continue;
                                     }
+                                    // A cluster in use ($Bitmap) belongs to an
+                                    // existing file: the signature match is
+                                    // counted and skipped without validation.
+                                    if let Some(bm) = bitmap {
+                                        if crate::ntfs::bitmap_bit(bm, key_start / unit) {
+                                            in_use_count.fetch_add(1, Ordering::Relaxed);
+                                            continue;
+                                        }
+                                    }
                                     let valid = match validate_inline(
                                         kind,
                                         &buf[p..],
@@ -920,21 +1117,19 @@ pub fn carve_runs(
                                             Some((kid, ext, start, size))
                                         }
                                         Inline::Invalid => None,
-                                        Inline::Fallback => {
-                                            validate(vol, kind, abs, max_size, cancel, buf, abs_start)
-                                        }
+                                        Inline::Fallback => validate(
+                                            vol,
+                                            kind,
+                                            abs,
+                                            max_size,
+                                            cancel,
+                                            buf,
+                                            abs_start,
+                                            &mut terms,
+                                        ),
                                     };
                                     if let Some((kid, ext, start, size)) = valid {
                                         found_count.fetch_add(1, Ordering::Relaxed);
-                                        if let Some(bm) = bitmap {
-                                            if crate::ntfs::bitmap_bit(bm, start / unit) {
-                                                // The cluster belongs to an
-                                                // existing file: counted only.
-                                                in_use_count
-                                                    .fetch_add(1, Ordering::Relaxed);
-                                                continue;
-                                            }
-                                        }
                                         let slot = recorded_count.fetch_add(1, Ordering::Relaxed);
                                         if slot < MAX_CARVE_HITS {
                                             let before = local_hits.len();
@@ -993,9 +1188,11 @@ pub fn carve_runs(
         }
     }
     dedup.truncate(MAX_CARVE_HITS);
+    // `total_found`: validated hits in free clusters (before the cap).
+    // `in_use`: signature matches in used clusters (not validated, not listed).
     let in_use = in_use_count.load(Ordering::Relaxed);
-    let total_found = found_count.load(Ordering::Relaxed).max(dedup.len() + in_use);
-    let truncated = total_found > dedup.len() + in_use;
+    let total_found = found_count.load(Ordering::Relaxed).max(dedup.len());
+    let truncated = total_found > dedup.len();
     progress(CarveProgress {
         done: total_bytes,
         total: total_bytes,
