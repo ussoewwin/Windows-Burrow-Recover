@@ -7,7 +7,10 @@
 - **NTFS $MFT recovery**: boot sector parsing, fragmented `$MFT` runlist walk, update-sequence-array fixup, `$FILE_NAME` (Win32 / DOS namespace selection), resident and non-resident unnamed `$DATA`, `$ATTRIBUTE_LIST` extension-record runlist merging, full-path reconstruction, `$Bitmap` free / reused cluster state, and recovery with per-cluster classification (data / 0xFF / 0x00, data survival rate).
 - **TRIM-aware raw reads**: clusters of deleted entries are read from the raw volume regardless of `$Bitmap` state; per-cluster data survival is measured and logged.
 - **Live fragment salvage**: multi-pass keyword search (UTF-8 and UTF-16LE) over free clusters or the whole volume with immediate window capture around every hit (`salvage_p<pass>_<offset>.bin`).
-- **Signature carving**: ZIP (PK local header + EOCD), PNG (IHDR + IEND), JPEG (FFD8FF + FFD9) and PDF (`%PDF-` + `%%EOF`) carving with selectable hits and recovery.
+- **Signature carving / Known File Types**: ZIP (PK local header + EOCD), PNG (IHDR + IEND), JPEG (FFD8FF + FFD9), PDF (`%PDF-` + `%%EOF`), 7z (next-header offset + size), BMP (header file size), GIF (block parser to the 0x3B trailer), RIFF WAV/AVI/WEBP (size field), SQLite (page size x page count) and ISO BMFF MP4/MOV/HEIC (atom walk) carving with selectable hits and recovery.
+- **Bad-sector tolerant recovery**: chunk reads retried 3 times, then retried through alternate raw paths, then filled with 0x00 and counted as unreadable chunks so the remaining data still recovers.
+- **Folder structure preservation**: optional (default on) recovery that recreates the reconstructed directory tree below the output folder.
+- **Wildcard file masks**: filter box accepts semicolon-separated `*` / `?` masks (e.g. `*.jpg;*.docx`).
 - **Volume Shadow Copy sources**: `vssadmin list shadows` parsing, shadow copy volumes offered in the target selector.
 - **Six-language interface**: Japanese, English, Simplified Chinese, Traditional Chinese, French and Spanish tables with runtime switching from the Settings tab; `settings.txt` persistence next to the executable.
 - **Tests**: unit tests for runlist / fixup / i18n table coverage and end-to-end tests over a synthetic NTFS image (scan, recover, carve, carve recover, salvage).

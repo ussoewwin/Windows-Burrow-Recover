@@ -126,6 +126,7 @@ pub struct App {
 
     // ---- recovery (shared by MFT and carve tabs)
     out_dir: String,
+    preserve_tree: bool,
     recovering: bool,
     recover_cancel: Arc<AtomicBool>,
 
@@ -330,6 +331,57 @@ fn out_dir_letter(path: &str) -> Option<char> {
     }
 }
 
+/// Wildcard match supporting `*` and `?`.
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut mark = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ti;
+            pi += 1;
+        } else if let Some(sp) = star {
+            pi = sp + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn filter_matches(e: &crate::scan::MftEntry, f: &str) -> bool {
+    if f.is_empty() {
+        return true;
+    }
+    if f.contains('*') || f.contains('?') {
+        let name = e.name.to_lowercase();
+        let path = e.full_path.to_lowercase();
+        for mask in f.split(';') {
+            let m = mask.trim();
+            if m.is_empty() {
+                continue;
+            }
+            if glob_match(m, &name) || glob_match(m, &path) {
+                return true;
+            }
+        }
+        false
+    } else {
+        e.name.to_lowercase().contains(f) || e.full_path.to_lowercase().contains(f)
+    }
+}
+
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_fonts(&cc.egui_ctx);
@@ -359,6 +411,10 @@ impl App {
             .cloned()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(default_out_dir);
+        let preserve_tree = cfg
+            .get("PreserveTree")
+            .map(|s| !s.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
         let check_bitmap = cfg
             .get("CheckBitmap")
             .map(|s| !s.eq_ignore_ascii_case("false"))
@@ -418,6 +474,7 @@ impl App {
             boot: None,
             scan_error: None,
             out_dir,
+            preserve_tree,
             recovering: false,
             recover_cancel: Arc::new(AtomicBool::new(false)),
             carving: false,
@@ -460,6 +517,7 @@ impl App {
         let lines = vec![
             format!("Language={}", LANG_NAMES[self.lang]),
             format!("OutDir={}", self.out_dir),
+            format!("PreserveTree={}", self.preserve_tree),
             format!("CheckBitmap={}", self.check_bitmap),
             format!("CarveFreeOnly={}", self.carve_free_only),
             format!("CarveMaxMB={}", self.carve_max_mb),
@@ -543,15 +601,9 @@ impl App {
     }
 
     fn rebuild_visible(&mut self) {
-        let f = self.filter.to_lowercase();
+        let f = self.filter.trim().to_lowercase();
         let mut v: Vec<usize> = (0..self.entries.len())
-            .filter(|&i| {
-                if f.is_empty() {
-                    return true;
-                }
-                let e = &self.entries[i];
-                e.name.to_lowercase().contains(&f) || e.full_path.to_lowercase().contains(&f)
-            })
+            .filter(|&i| filter_matches(&self.entries[i], &f))
             .collect();
         let key = self.sort_key;
         let asc = self.sort_asc;
@@ -651,6 +703,7 @@ impl App {
         let path = self.volume_path.clone();
         let cancel = self.recover_cancel.clone();
         let tx = self.tx.clone();
+        let preserve_tree = self.preserve_tree;
         let msg = tf(
             self.lang,
             "LogRecoverStart",
@@ -662,7 +715,7 @@ impl App {
             let progress = move |p: RecoverProgress| {
                 let _ = tx2.send(Msg::RecoverProg(p));
             };
-            let res = recover::recover_entries(&path, &list, &out, &cancel, &progress);
+            let res = recover::recover_entries(&path, &list, &out, preserve_tree, &cancel, &progress);
             let _ = tx.send(Msg::RecoverDone(res));
         });
     }
@@ -854,6 +907,13 @@ impl App {
                             Arg::from(ap.as_str()),
                             Arg::from(f.alt_reads),
                         ],
+                    ));
+                }
+                if f.bad_chunks > 0 {
+                    self.log(tf(
+                        lang,
+                        "LogBadChunks",
+                        &[Arg::from(f.path.as_str()), Arg::from(f.bad_chunks)],
                     ));
                 }
             }
@@ -2200,6 +2260,12 @@ impl App {
                         .color(C_TEXT2)
                         .size(11.0),
                 );
+                if ui
+                    .checkbox(&mut self.preserve_tree, t(lang, "SetPreserveTree"))
+                    .changed()
+                {
+                    changed = true;
+                }
             });
             ui.add_space(8.0);
             ui.group(|ui| {

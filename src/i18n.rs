@@ -177,7 +177,7 @@ const JA: &[(&str, &str)] = &[
     ("Stop", "中止"),
     ("CheckBitmap", "$Bitmap で空きクラスタ判定"),
     ("Filter", "フィルタ:"),
-    ("FilterHint", "名前 / パスで絞り込み"),
+    ("FilterHint", "名前 / パス / マスクで絞り込み (例: *.jpg;*.docx)"),
     ("SelectAllVisible", "表示中を全選択"),
     ("ClearSelection", "選択解除"),
     ("ShownCount", "表示 {0} / {1} 件（削除済みエントリ）"),
@@ -234,6 +234,7 @@ const JA: &[(&str, &str)] = &[
     ("LabelRecover", "復元"),
     ("LabelCarveRecover", "カービング復元"),
     ("LogAltRead", "別経路読み取りでデータを確保: {0} [{1}] ({2} チャンクで改善)"),
+    ("LogBadChunks", "読み取り不能チャンク {1} 件（0x00 で埋め戻し）: {0}"),
         ("LogErasedNote", "注意: {0} 件は全クラスタが 0x00/0xFF でした（TRIM 消去済みの可能性）"),
     ("LogCarveStart", "カービング開始: {0} (空きクラスタのみ={1}, 最大 {2} MB)"),
     ("LogCarveDone", "カービング完了: {0} バイト走査、ヒット {1} 件"),
@@ -288,7 +289,7 @@ const JA: &[(&str, &str)] = &[
     ("CarveStart", "カービング開始"),
     ("CarveFreeOnly", "空きクラスタのみ走査 ($Bitmap)"),
     ("CarveMaxSize", "最大サイズ (MB):"),
-    ("CarveTargets", "対象: ZIP / PNG / JPEG / PDF"),
+    ("CarveTargets", "対象: ZIP / PNG / JPEG / PDF / 7z / BMP / GIF / RIFF (WAV/AVI/WEBP) / SQLite / MP4"),
     ("CarveHits", "ヒット {0} 件（走査 {1} バイト）"),
     ("SalvageTitle", "断片サルベージ（TRIM 消去と並行して即時確保）"),
     ("SalvageDesc", "キーワード（ファイル名の一部など）を含む領域を空きクラスタから探し、ヒット周辺を直ちにファイルへ保存します。TRIM による消去が進む前に断片を確保するため、複数パスで反復走査します。"),
@@ -308,6 +309,7 @@ const JA: &[(&str, &str)] = &[
     ("SetLicense", "ライセンス"),
     ("SetCheckBitmapHint", "スキャン時に $Bitmap を読み、削除済みファイルのクラスタが空きか再使用済みかを表示します"),
     ("SetCarveFreeHint", "カービングを空きクラスタのみに限定する（オフでボリューム全体を走査）"),
+    ("SetPreserveTree", "フォルダ構造を再現して復元する"),
 ];
 
 const EN: &[(&str, &str)] = &[
@@ -328,7 +330,7 @@ const EN: &[(&str, &str)] = &[
     ("Stop", "Stop"),
     ("CheckBitmap", "Check free clusters via $Bitmap"),
     ("Filter", "Filter:"),
-    ("FilterHint", "Filter by name / path"),
+    ("FilterHint", "Filter by name / path / mask (e.g. *.jpg;*.docx)"),
     ("SelectAllVisible", "Select all shown"),
     ("ClearSelection", "Clear selection"),
     ("ShownCount", "Showing {0} / {1} (deleted entries)"),
@@ -385,6 +387,7 @@ const EN: &[(&str, &str)] = &[
     ("LabelRecover", "Recovery"),
     ("LabelCarveRecover", "Carve recovery"),
     ("LogAltRead", "Alternate read path recovered data: {0} [{1}] ({2} chunks improved)"),
+    ("LogBadChunks", "Unreadable chunks {1} (filled with 0x00): {0}"),
         ("LogErasedNote", "Note: {0} files had all clusters at 0x00/0xFF (possibly erased by TRIM)"),
     ("LogCarveStart", "Carving started: {0} (free clusters only={1}, max {2} MB)"),
     ("LogCarveDone", "Carving complete: {0} bytes scanned, {1} hits"),
@@ -439,7 +442,7 @@ const EN: &[(&str, &str)] = &[
     ("CarveStart", "Start carving"),
     ("CarveFreeOnly", "Scan free clusters only ($Bitmap)"),
     ("CarveMaxSize", "Max size (MB):"),
-    ("CarveTargets", "Targets: ZIP / PNG / JPEG / PDF"),
+    ("CarveTargets", "Targets: ZIP / PNG / JPEG / PDF / 7z / BMP / GIF / RIFF (WAV/AVI/WEBP) / SQLite / MP4"),
     ("CarveHits", "{0} hits ({1} bytes scanned)"),
     ("SalvageTitle", "Fragment salvage (capture immediately, racing TRIM erasure)"),
     ("SalvageDesc", "Searches free clusters for a keyword (part of a file name etc.) and immediately saves the area around each hit to disk. Several passes are run so fragments are captured while TRIM erasure is still in progress."),
@@ -459,6 +462,7 @@ const EN: &[(&str, &str)] = &[
     ("SetLicense", "License"),
     ("SetCheckBitmapHint", "Reads $Bitmap during a scan and shows whether a deleted file's clusters are free or reused"),
     ("SetCarveFreeHint", "Restrict carving to free clusters (off scans the whole volume)"),
+    ("SetPreserveTree", "Recreate the original folder structure when recovering"),
 ];
 
 const CS: &[(&str, &str)] = &[
@@ -479,7 +483,7 @@ const CS: &[(&str, &str)] = &[
     ("Stop", "停止"),
     ("CheckBitmap", "通过 $Bitmap 判断空闲簇"),
     ("Filter", "筛选:"),
-    ("FilterHint", "按名称 / 路径筛选"),
+    ("FilterHint", "按名称 / 路径 / 掩码筛选 (例: *.jpg;*.docx)"),
     ("SelectAllVisible", "全选显示项"),
     ("ClearSelection", "取消选择"),
     ("ShownCount", "显示 {0} / {1} 项（已删除条目）"),
@@ -536,6 +540,7 @@ const CS: &[(&str, &str)] = &[
     ("LabelRecover", "恢复"),
     ("LabelCarveRecover", "雕刻恢复"),
     ("LogAltRead", "备用读取路径取得了数据: {0} [{1}]（{2} 个块得到改善）"),
+    ("LogBadChunks", "无法读取的块 {1} 个（已用 0x00 填充）: {0}"),
         ("LogErasedNote", "注意: {0} 项的全部簇均为 0x00/0xFF（可能已被 TRIM 擦除）"),
     ("LogCarveStart", "开始雕刻: {0} (仅空闲簇={1}, 最大 {2} MB)"),
     ("LogCarveDone", "雕刻完成: 已扫描 {0} 字节，命中 {1} 项"),
@@ -590,7 +595,7 @@ const CS: &[(&str, &str)] = &[
     ("CarveStart", "开始雕刻"),
     ("CarveFreeOnly", "仅扫描空闲簇 ($Bitmap)"),
     ("CarveMaxSize", "最大大小 (MB):"),
-    ("CarveTargets", "目标格式: ZIP / PNG / JPEG / PDF"),
+    ("CarveTargets", "目标格式: ZIP / PNG / JPEG / PDF / 7z / BMP / GIF / RIFF (WAV/AVI/WEBP) / SQLite / MP4"),
     ("CarveHits", "命中 {0} 项（已扫描 {1} 字节）"),
     ("SalvageTitle", "片段抢救（与 TRIM 擦除赛跑，即时捕获）"),
     ("SalvageDesc", "在空闲簇中搜索包含关键词（文件名的一部分等）的区域，并立即将命中周围保存为文件。为了在 TRIM 擦除推进前捕获片段，会进行多遍重复扫描。"),
@@ -610,6 +615,7 @@ const CS: &[(&str, &str)] = &[
     ("SetLicense", "许可证"),
     ("SetCheckBitmapHint", "扫描时读取 $Bitmap，显示删除文件的簇是空闲还是已被重新使用"),
     ("SetCarveFreeHint", "将雕刻限定在空闲簇（关闭则扫描整个卷）"),
+    ("SetPreserveTree", "恢复时重现原始文件夹结构"),
 ];
 
 const CT: &[(&str, &str)] = &[
@@ -630,7 +636,7 @@ const CT: &[(&str, &str)] = &[
     ("Stop", "停止"),
     ("CheckBitmap", "透過 $Bitmap 判斷空閒叢集"),
     ("Filter", "篩選:"),
-    ("FilterHint", "依名稱 / 路徑篩選"),
+    ("FilterHint", "依名稱 / 路徑 / 遮罩篩選 (例: *.jpg;*.docx)"),
     ("SelectAllVisible", "全選顯示項"),
     ("ClearSelection", "取消選取"),
     ("ShownCount", "顯示 {0} / {1} 項（已刪除項目）"),
@@ -687,6 +693,7 @@ const CT: &[(&str, &str)] = &[
     ("LabelRecover", "復原"),
     ("LabelCarveRecover", "雕刻復原"),
     ("LogAltRead", "備援讀取路徑取得了資料: {0} [{1}]（{2} 個區塊獲得改善）"),
+    ("LogBadChunks", "無法讀取的區塊 {1} 個（已用 0x00 填補）: {0}"),
         ("LogErasedNote", "注意: {0} 項的全部叢集均為 0x00/0xFF（可能已被 TRIM 抹除）"),
     ("LogCarveStart", "開始雕刻: {0} (僅空閒叢集={1}, 最大 {2} MB)"),
     ("LogCarveDone", "雕刻完成: 已掃描 {0} 位元組，命中 {1} 項"),
@@ -741,7 +748,7 @@ const CT: &[(&str, &str)] = &[
     ("CarveStart", "開始雕刻"),
     ("CarveFreeOnly", "僅掃描空閒叢集 ($Bitmap)"),
     ("CarveMaxSize", "最大大小 (MB):"),
-    ("CarveTargets", "目標格式: ZIP / PNG / JPEG / PDF"),
+    ("CarveTargets", "目標格式: ZIP / PNG / JPEG / PDF / 7z / BMP / GIF / RIFF (WAV/AVI/WEBP) / SQLite / MP4"),
     ("CarveHits", "命中 {0} 項（已掃描 {1} 位元組）"),
     ("SalvageTitle", "片段搶救（與 TRIM 抹除賽跑，即時擷取）"),
     ("SalvageDesc", "在空閒叢集中搜尋包含關鍵字（檔名的一部分等）的區域，並立即將命中周圍儲存為檔案。為了在 TRIM 抹除推進前擷取片段，會進行多遍重複掃描。"),
@@ -761,6 +768,7 @@ const CT: &[(&str, &str)] = &[
     ("SetLicense", "授權條款"),
     ("SetCheckBitmapHint", "掃描時讀取 $Bitmap，顯示刪除檔案的叢集是空閒還是已被重新使用"),
     ("SetCarveFreeHint", "將雕刻限定在空閒叢集（關閉則掃描整個磁碟區）"),
+    ("SetPreserveTree", "復原時重現原始資料夾結構"),
 ];
 
 const FR: &[(&str, &str)] = &[
@@ -781,7 +789,7 @@ const FR: &[(&str, &str)] = &[
     ("Stop", "Arrêter"),
     ("CheckBitmap", "Vérifier les clusters libres via $Bitmap"),
     ("Filter", "Filtre :"),
-    ("FilterHint", "Filtrer par nom / chemin"),
+    ("FilterHint", "Filtrer par nom / chemin / masque (ex. *.jpg;*.docx)"),
     ("SelectAllVisible", "Tout sélectionner (visibles)"),
     ("ClearSelection", "Désélectionner"),
     ("ShownCount", "Affichage {0} / {1} (entrées supprimées)"),
@@ -838,6 +846,7 @@ const FR: &[(&str, &str)] = &[
     ("LabelRecover", "Récupération"),
     ("LabelCarveRecover", "Récupération par carving"),
     ("LogAltRead", "Un autre chemin de lecture a récupéré des données : {0} [{1}] ({2} blocs améliorés)"),
+    ("LogBadChunks", "Blocs illisibles {1} (remplis par 0x00) : {0}"),
         ("LogErasedNote", "Remarque : {0} fichiers avaient tous leurs clusters à 0x00/0xFF (probablement effacés par TRIM)"),
     ("LogCarveStart", "Carving démarré : {0} (clusters libres uniquement={1}, max {2} Mo)"),
     ("LogCarveDone", "Carving terminé : {0} octets analysés, {1} correspondances"),
@@ -892,7 +901,7 @@ const FR: &[(&str, &str)] = &[
     ("CarveStart", "Lancer le carving"),
     ("CarveFreeOnly", "Analyser seulement les clusters libres ($Bitmap)"),
     ("CarveMaxSize", "Taille max (Mo) :"),
-    ("CarveTargets", "Formats : ZIP / PNG / JPEG / PDF"),
+    ("CarveTargets", "Formats : ZIP / PNG / JPEG / PDF / 7z / BMP / GIF / RIFF (WAV/AVI/WEBP) / SQLite / MP4"),
     ("CarveHits", "{0} correspondances ({1} octets analysés)"),
     ("SalvageTitle", "Sauvetage de fragments (capture immédiate, course contre l'effacement TRIM)"),
     ("SalvageDesc", "Recherche dans les clusters libres une zone contenant un mot-clé (partie d'un nom de fichier, etc.) et enregistre immédiatement les abords de chaque correspondance. Plusieurs passes sont effectuées pour capturer les fragments pendant que l'effacement TRIM est encore en cours."),
@@ -912,6 +921,7 @@ const FR: &[(&str, &str)] = &[
     ("SetLicense", "Licence"),
     ("SetCheckBitmapHint", "Lit $Bitmap pendant l'analyse et indique si les clusters d'un fichier supprimé sont libres ou réutilisés"),
     ("SetCarveFreeHint", "Limite le carving aux clusters libres (désactivé : analyse tout le volume)"),
+    ("SetPreserveTree", "Recréer l'arborescence d'origine lors de la récupération"),
 ];
 
 const ES: &[(&str, &str)] = &[
@@ -932,7 +942,7 @@ const ES: &[(&str, &str)] = &[
     ("Stop", "Detener"),
     ("CheckBitmap", "Comprobar clústeres libres con $Bitmap"),
     ("Filter", "Filtro:"),
-    ("FilterHint", "Filtrar por nombre / ruta"),
+    ("FilterHint", "Filtrar por nombre / ruta / máscara (ej. *.jpg;*.docx)"),
     ("SelectAllVisible", "Seleccionar todo (visibles)"),
     ("ClearSelection", "Deseleccionar"),
     ("ShownCount", "Mostrando {0} / {1} (entradas eliminadas)"),
@@ -989,6 +999,7 @@ const ES: &[(&str, &str)] = &[
     ("LabelRecover", "Recuperación"),
     ("LabelCarveRecover", "Recuperación por carving"),
     ("LogAltRead", "Otra ruta de lectura recuperó datos: {0} [{1}] ({2} bloques mejorados)"),
+    ("LogBadChunks", "Bloques ilegibles {1} (rellenados con 0x00): {0}"),
         ("LogErasedNote", "Nota: {0} archivos tenían todos los clústeres en 0x00/0xFF (posiblemente borrados por TRIM)"),
     ("LogCarveStart", "Carving iniciado: {0} (solo clústeres libres={1}, máx. {2} MB)"),
     ("LogCarveDone", "Carving completado: {0} bytes escaneados, {1} coincidencias"),
@@ -1043,7 +1054,7 @@ const ES: &[(&str, &str)] = &[
     ("CarveStart", "Iniciar carving"),
     ("CarveFreeOnly", "Escanear solo clústeres libres ($Bitmap)"),
     ("CarveMaxSize", "Tamaño máx. (MB):"),
-    ("CarveTargets", "Formatos: ZIP / PNG / JPEG / PDF"),
+    ("CarveTargets", "Formatos: ZIP / PNG / JPEG / PDF / 7z / BMP / GIF / RIFF (WAV/AVI/WEBP) / SQLite / MP4"),
     ("CarveHits", "{0} coincidencias ({1} bytes escaneados)"),
     ("SalvageTitle", "Rescate de fragmentos (captura inmediata, a la carrera contra el borrado TRIM)"),
     ("SalvageDesc", "Busca en los clústeres libres una zona que contenga una palabra clave (parte de un nombre de archivo, etc.) y guarda de inmediato el área alrededor de cada coincidencia. Se realizan varias pasadas para capturar fragmentos mientras el borrado TRIM aún está en curso."),
@@ -1063,6 +1074,7 @@ const ES: &[(&str, &str)] = &[
     ("SetLicense", "Licencia"),
     ("SetCheckBitmapHint", "Lee $Bitmap durante el análisis y muestra si los clústeres de un archivo eliminado están libres o reutilizados"),
     ("SetCarveFreeHint", "Limita el carving a clústeres libres (desactivado: escanea todo el volumen)"),
+    ("SetPreserveTree", "Recrear la estructura de carpetas original al recuperar"),
 ];
 
 #[cfg(test)]

@@ -22,7 +22,10 @@
   - Resident data stored inside the MFT record is recovered directly from the record.
   - Non-resident files are recovered by streaming their data runs; every cluster read is classified as **data**, **0xFF** or **0x00** and the data survival rate is reported in the log.
 - **Live fragment salvage** (`src/salvage.rs`): searches free clusters (or the whole volume) for a keyword — UTF-8 and UTF-16LE — across several passes and immediately writes the window around every hit (`before` / `after`, configurable in KB) to disk before continuing the scan. Repeated passes capture fragments while TRIM erasure is still in progress.
-- **Signature carving** (`src/carve.rs`): format-aware carving of free clusters (or the whole volume) for **ZIP** (local header + EOCD, covers DOCX/XLSX/PPTX/JAR), **PNG** (IHDR + IEND), **JPEG** (FFD8FF + FFD9) and **PDF** (`%PDF-` + `%%EOF`), with selectable hits written to the output folder.
+- **Signature carving / Known File Types** (`src/carve.rs`): format-aware carving of free clusters (or the whole volume) with reliable end / size detection for **ZIP** (local header + EOCD, covers DOCX/XLSX/PPTX/JAR), **PNG** (IHDR + IEND), **JPEG** (FFD8FF + FFD9), **PDF** (`%PDF-` + `%%EOF`), **7z** (next-header offset + size), **BMP** (header file size), **GIF** (block parser to the 0x3B trailer), **RIFF** (WAV / AVI / WEBP size field), **SQLite** (page size × page count) and **ISO BMFF** (MP4 / MOV / HEIC atom walk). Selectable hits are written to the output folder.
+- **Bad-sector tolerant recovery**: each data chunk is retried three times; if it still cannot be read it is re-read through the alternate raw paths, and as a last resort filled with 0x00 while the rest of the file continues. Unreadable chunks are counted and reported separately in the log.
+- **Folder structure preservation**: recovered files are written below the output folder mirroring the reconstructed original directory tree (toggle in Settings; off = flat output).
+- **Wildcard file masks**: the filter box accepts semicolon-separated masks (`*.jpg;*.docx`, `?` and `*` supported) in addition to substring search on name / path.
 - **Volume Shadow Copy sources** (`src/winutil.rs`): enumerates snapshots with `vssadmin list shadows` and offers each shadow copy volume (`\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN`) in the target combo box, so pre-deletion copies can be scanned with the same engine.
 - **Six-language interface**: Japanese (`日本語`), English, Simplified Chinese (`简体中文`), Traditional Chinese (`繁體中文`), French (`Français`) and Spanish (`Español`), switchable at runtime from the Settings tab.
 - **House UI**: custom title bar, pill navigation, footer status bar, Obsidian Charcoal + Emerald Teal palette, embedded mascot icon, per-row details panel, filter / sort, virtualized result tables and a live log.
@@ -44,7 +47,7 @@ Custom title bar with mascot icon, pill navigation, target volume selector, scan
 
 1. Start `DataRecover.exe` and accept the elevation prompt.
 2. **MFT Recovery** tab: choose the target volume (`D:` etc.) or a shadow copy, then click **Start scan**.
-3. Filter / sort the deleted entries, tick the files to recover, select an output folder on **another** volume (a warning is shown if it is the same volume) and click **Recover selected**.
+3. Filter / sort the deleted entries (wildcard masks such as `*.jpg;*.docx` work), tick the files to recover, select an output folder on **another** volume (a warning is shown if it is the same volume) and click **Recover selected**.
 4. Read the log: each recovered file reports its data survival rate and the number of data / 0xFF / 0x00 clusters read.
 5. **Carving / Fragment Salvage** tab:
    - *Carving*: select the maximum carved object size and click **Start carving** for ZIP / PNG / JPEG / PDF hits, then recover the selected hits.
@@ -62,6 +65,7 @@ CarveFreeOnly=true         # restrict carving and salvage to free clusters
 CarveMaxMB=512             # maximum carved object size
 SalvageNeedle=flash_attn   # last salvage keyword
 SalvagePasses=3            # number of salvage passes
+PreserveTree=true          # recreate the original folder tree below OutDir
 SalvageBeforeKB=512        # bytes captured before a hit
 SalvageAfterKB=4096        # bytes captured after a hit
 SalvageUtf16=true          # also search the UTF-16LE encoding of the keyword

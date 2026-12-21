@@ -1,7 +1,10 @@
-//! Signature carving over free (unallocated) clusters or the whole volume.
+//! Signature carving ("Known File Types" raw file search) over free clusters
+//! or the whole volume.
 //!
-//! Supported formats with a known terminator: ZIP (PK local header + EOCD),
-//! PNG (IHDR .. IEND), JPEG (FFD8FF .. FFD9), PDF (%PDF- .. %%EOF).
+//! Supported formats with reliable end / size detection:
+//!   ZIP (+ DOCX/XLSX/PPTX since they are ZIP containers), PNG, JPEG, PDF,
+//!   7z, BMP, GIF, RIFF (WAV / AVI / WEBP), SQLite, MP4/MOV/HEIC (ISO BMFF).
+//!
 //! Carving also works after TRIM in the sense that whatever survives in the
 //! returned clusters is detected and extracted; erased clusters simply match
 //! nothing.
@@ -25,6 +28,44 @@ const SIG_EOCD: &[u8] = b"PK\x05\x06";
 const SIG_PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 const SIG_JPG: &[u8] = b"\xFF\xD8\xFF";
 const SIG_PDF: &[u8] = b"%PDF-";
+const SIG_7Z: &[u8] = b"\x37\x7A\xBC\xAF\x27\x1C";
+const SIG_BMP: &[u8] = b"BM";
+const SIG_GIF87: &[u8] = b"GIF87a";
+const SIG_GIF89: &[u8] = b"GIF89a";
+const SIG_RIFF: &[u8] = b"RIFF";
+const SIG_SQLITE: &[u8] = b"SQLite format 3\x00";
+const SIG_FTYP: &[u8] = b"ftyp";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Zip,
+    Png,
+    Jpg,
+    Pdf,
+    SevenZ,
+    Bmp,
+    Gif,
+    Riff,
+    Sqlite,
+    Mp4,
+}
+
+impl Kind {
+    fn id(self) -> &'static str {
+        match self {
+            Kind::Zip => "zip",
+            Kind::Png => "png",
+            Kind::Jpg => "jpg",
+            Kind::Pdf => "pdf",
+            Kind::SevenZ => "7z",
+            Kind::Bmp => "bmp",
+            Kind::Gif => "gif",
+            Kind::Riff => "riff",
+            Kind::Sqlite => "sqlite",
+            Kind::Mp4 => "mp4",
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct CarveHit {
@@ -86,6 +127,15 @@ pub fn free_cluster_runs(bitmap: &[u8], total_clusters: u64) -> Vec<(u64, u64)> 
     runs
 }
 
+fn read_n(vol: &Volume, abs: u64, n: usize) -> Option<Vec<u8>> {
+    let mut b = vec![0u8; n];
+    let got = vol.read_at(abs, &mut b).ok()?;
+    if got < n {
+        return None;
+    }
+    Some(b)
+}
+
 fn find_forward(
     vol: &Volume,
     from: u64,
@@ -133,10 +183,7 @@ fn find_forward(
 }
 
 fn zip_size(vol: &Volume, abs: u64, max_size: u64, cancel: &AtomicBool) -> Option<u64> {
-    let mut h = [0u8; 30];
-    if vol.read_at(abs, &mut h).ok()? < 30 {
-        return None;
-    }
+    let h = read_n(vol, abs, 30)?;
     let version = u16::from_le_bytes([h[4], h[5]]);
     let method = u16::from_le_bytes([h[8], h[9]]);
     let fnlen = u16::from_le_bytes([h[26], h[27]]) as usize;
@@ -148,8 +195,8 @@ fn zip_size(vol: &Volume, abs: u64, max_size: u64, cancel: &AtomicBool) -> Optio
     if eocd <= abs {
         return None;
     }
-    let mut e = [0u8; 22];
-    if vol.read_at(eocd, &mut e).ok()? < 22 || &e[0..4] != SIG_EOCD {
+    let e = read_n(vol, eocd, 22)?;
+    if &e[0..4] != SIG_EOCD {
         return None;
     }
     let comment = u16::from_le_bytes([e[20], e[21]]) as u64;
@@ -161,10 +208,7 @@ fn zip_size(vol: &Volume, abs: u64, max_size: u64, cancel: &AtomicBool) -> Optio
 }
 
 fn png_size(vol: &Volume, abs: u64, max_size: u64, cancel: &AtomicBool) -> Option<u64> {
-    let mut h = [0u8; 33];
-    if vol.read_at(abs, &mut h).ok()? < 33 {
-        return None;
-    }
+    let h = read_n(vol, abs, 33)?;
     if &h[12..16] != b"IHDR" {
         return None;
     }
@@ -186,9 +230,8 @@ fn jpg_size(vol: &Volume, abs: u64, max_size: u64, cancel: &AtomicBool) -> Optio
 }
 
 fn pdf_size(vol: &Volume, abs: u64, max_size: u64, cancel: &AtomicBool) -> Option<u64> {
-    // Require a digit right after "%PDF-" (e.g. %PDF-1.7).
-    let mut v = [0u8; 1];
-    if vol.read_at(abs + 5, &mut v).ok()? < 1 || !v[0].is_ascii_digit() {
+    let v = read_n(vol, abs + 5, 1)?;
+    if !v[0].is_ascii_digit() {
         return None;
     }
     let e = find_forward(vol, abs + 5, max_size, b"%%EOF", cancel)?;
@@ -208,6 +251,253 @@ fn pdf_size(vol: &Volume, abs: u64, max_size: u64, cancel: &AtomicBool) -> Optio
         return None;
     }
     Some(end - abs)
+}
+
+fn sevenz_size(vol: &Volume, abs: u64, max_size: u64) -> Option<u64> {
+    let h = read_n(vol, abs, 32)?;
+    if &h[0..6] != SIG_7Z {
+        return None;
+    }
+    let next_off = u64::from_le_bytes(h[12..20].try_into().ok()?);
+    let next_size = u64::from_le_bytes(h[20..28].try_into().ok()?);
+    let total = 32u64.checked_add(next_off)?.checked_add(next_size)?;
+    if total < 32 || total > max_size {
+        return None;
+    }
+    if vol.size > 0 && abs.checked_add(total)? > vol.size {
+        return None;
+    }
+    Some(total)
+}
+
+fn bmp_size(vol: &Volume, abs: u64, max_size: u64) -> Option<u64> {
+    let h = read_n(vol, abs, 18)?;
+    if &h[0..2] != SIG_BMP {
+        return None;
+    }
+    let file_size = u32::from_le_bytes(h[2..6].try_into().ok()?) as u64;
+    if file_size < 26 || file_size > max_size {
+        return None;
+    }
+    if h[6] != 0 || h[7] != 0 || h[8] != 0 || h[9] != 0 {
+        return None;
+    }
+    let off_bits = u32::from_le_bytes(h[10..14].try_into().ok()?) as u64;
+    if off_bits < 14 || off_bits > file_size {
+        return None;
+    }
+    let dib = u32::from_le_bytes(h[14..18].try_into().ok()?);
+    if !matches!(dib, 12 | 40 | 52 | 56 | 64 | 108 | 124) {
+        return None;
+    }
+    if vol.size > 0 && abs.checked_add(file_size)? > vol.size {
+        return None;
+    }
+    Some(file_size)
+}
+
+/// Parse a GIF stream to its 0x3B trailer.
+fn gif_info(vol: &Volume, abs: u64, max_size: u64) -> Option<(&'static str, u64)> {
+    let h = read_n(vol, abs, 13)?;
+    if &h[0..6] != SIG_GIF87 && &h[0..6] != SIG_GIF89 {
+        return None;
+    }
+    let volume_end = if vol.size > 0 { vol.size } else { u64::MAX };
+    let limit = abs.saturating_add(max_size).min(volume_end);
+    let mut pos: u64 = 13;
+    let packed = h[10];
+    if packed & 0x80 != 0 {
+        pos += 3u64 * (1u64 << ((packed & 7) as u32 + 1));
+    }
+    let mut guard = 0u32;
+    while guard < 2_000_000 {
+        guard += 1;
+        if abs.saturating_add(pos).saturating_add(1) > limit {
+            return None;
+        }
+        let c = read_n(vol, abs + pos, 1)?[0];
+        pos += 1;
+        match c {
+            0x3B => return Some(("gif", pos)),
+            0x21 => {
+                // Extension: label byte then sub-blocks.
+                if abs.saturating_add(pos).saturating_add(1) > limit {
+                    return None;
+                }
+                pos += 1;
+                loop {
+                    if abs.saturating_add(pos).saturating_add(1) > limit {
+                        return None;
+                    }
+                    let sz = read_n(vol, abs + pos, 1)?[0] as u64;
+                    pos += 1;
+                    if sz == 0 {
+                        break;
+                    }
+                    pos += sz;
+                }
+            }
+            0x2C => {
+                // Image descriptor (9 bytes) + optional local color table.
+                let d = read_n(vol, abs + pos, 9)?;
+                let lpacked = d[8];
+                pos += 9;
+                if lpacked & 0x80 != 0 {
+                    pos += 3u64 * (1u64 << ((lpacked & 7) as u32 + 1));
+                }
+                pos += 1; // LZW minimum code size
+                loop {
+                    if abs.saturating_add(pos).saturating_add(1) > limit {
+                        return None;
+                    }
+                    let sz = read_n(vol, abs + pos, 1)?[0] as u64;
+                    pos += 1;
+                    if sz == 0 {
+                        break;
+                    }
+                    pos += sz;
+                }
+            }
+            _ => return None,
+        }
+        if abs.saturating_add(pos) > limit {
+            return None;
+        }
+    }
+    None
+}
+
+fn riff_info(vol: &Volume, abs: u64, max_size: u64) -> Option<(&'static str, u64)> {
+    let h = read_n(vol, abs, 12)?;
+    if &h[0..4] != SIG_RIFF {
+        return None;
+    }
+    let size = u32::from_le_bytes(h[4..8].try_into().ok()?) as u64;
+    let total = size.checked_add(8)?;
+    if size < 4 || total > max_size {
+        return None;
+    }
+    let ext = match &h[8..12] {
+        b"WAVE" => "wav",
+        b"AVI " => "avi",
+        b"WEBP" => "webp",
+        _ => return None,
+    };
+    if vol.size > 0 && abs.checked_add(total)? > vol.size {
+        return None;
+    }
+    Some((ext, total))
+}
+
+fn sqlite_size(vol: &Volume, abs: u64, max_size: u64) -> Option<u64> {
+    let h = read_n(vol, abs, 32)?;
+    if &h[0..16] != SIG_SQLITE {
+        return None;
+    }
+    let ps_raw = u16::from_be_bytes([h[16], h[17]]);
+    let page_size = if ps_raw == 1 {
+        65536u64
+    } else {
+        ps_raw as u64
+    };
+    if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() {
+        return None;
+    }
+    let pages = u32::from_be_bytes(h[28..32].try_into().ok()?) as u64;
+    if pages == 0 {
+        return None;
+    }
+    let size = pages.checked_mul(page_size)?;
+    if size > max_size {
+        return None;
+    }
+    if vol.size > 0 && abs.checked_add(size)? > vol.size {
+        return None;
+    }
+    Some(size)
+}
+
+/// Walk ISO BMFF (MP4 / MOV / HEIC) top-level atoms starting at `ftyp_pos - 4`.
+fn mp4_info(vol: &Volume, ftyp_pos: u64, max_size: u64) -> Option<(&'static str, u64, u64)> {
+    if ftyp_pos < 4 {
+        return None;
+    }
+    let start = ftyp_pos - 4;
+    let volume_end = if vol.size > 0 { vol.size } else { u64::MAX };
+    let limit = start.saturating_add(max_size).min(volume_end);
+    let mut pos = start;
+    let mut atoms = 0u32;
+    let mut ext = "mp4";
+    let mut saw_ftyp = false;
+    while pos.saturating_add(8) <= limit && atoms < 100000 {
+        let h8 = read_n(vol, pos, 8)?;
+        let sz32 = u32::from_be_bytes([h8[0], h8[1], h8[2], h8[3]]);
+        let typ = &h8[4..8];
+        let (hdr, size) = if sz32 == 1 {
+            let h16 = read_n(vol, pos, 16)?;
+            let large = u64::from_be_bytes(h16[8..16].try_into().ok()?);
+            (16u64, large)
+        } else if sz32 == 0 {
+            let end = limit;
+            if !saw_ftyp || end <= start {
+                return None;
+            }
+            return Some((ext, start, end - start));
+        } else {
+            (8u64, sz32 as u64)
+        };
+        if size < hdr || pos.saturating_add(size) > limit {
+            break;
+        }
+        if atoms == 0 {
+            if typ != SIG_FTYP {
+                return None;
+            }
+            saw_ftyp = true;
+            if size >= 12 {
+                if let Some(brand) = read_n(vol, pos + 8, 4) {
+                    if &brand == b"qt  " {
+                        ext = "mov";
+                    } else if &brand == b"heic"
+                        || &brand == b"heix"
+                        || &brand == b"mif1"
+                        || &brand == b"msf1"
+                        || &brand == b"avif"
+                    {
+                        ext = "heic";
+                    }
+                }
+            }
+        }
+        pos += size;
+        atoms += 1;
+    }
+    if saw_ftyp && atoms >= 1 && pos > start {
+        Some((ext, start, pos - start))
+    } else {
+        None
+    }
+}
+
+fn validate(
+    vol: &Volume,
+    kind: Kind,
+    abs: u64,
+    max_size: u64,
+    cancel: &AtomicBool,
+) -> Option<(&'static str, &'static str, u64, u64)> {
+    match kind {
+        Kind::Zip => zip_size(vol, abs, max_size, cancel).map(|s| ("zip", "zip", abs, s)),
+        Kind::Png => png_size(vol, abs, max_size, cancel).map(|s| ("png", "png", abs, s)),
+        Kind::Jpg => jpg_size(vol, abs, max_size, cancel).map(|s| ("jpg", "jpg", abs, s)),
+        Kind::Pdf => pdf_size(vol, abs, max_size, cancel).map(|s| ("pdf", "pdf", abs, s)),
+        Kind::SevenZ => sevenz_size(vol, abs, max_size).map(|s| ("7z", "7z", abs, s)),
+        Kind::Bmp => bmp_size(vol, abs, max_size).map(|s| ("bmp", "bmp", abs, s)),
+        Kind::Gif => gif_info(vol, abs, max_size).map(|(ext, s)| ("gif", ext, abs, s)),
+        Kind::Riff => riff_info(vol, abs, max_size).map(|(ext, s)| ("riff", ext, abs, s)),
+        Kind::Sqlite => sqlite_size(vol, abs, max_size).map(|s| ("sqlite", "sqlite", abs, s)),
+        Kind::Mp4 => mp4_info(vol, abs, max_size).map(|(ext, start, s)| ("mp4", ext, start, s)),
+    }
 }
 
 fn push_hit(
@@ -252,10 +542,21 @@ pub fn carve_volume(
         .map(|(_, c)| c.saturating_mul(boot.cluster_size))
         .sum();
 
-    let f_zip = Finder::new(SIG_ZIP);
-    let f_png = Finder::new(SIG_PNG);
-    let f_jpg = Finder::new(SIG_JPG);
-    let f_pdf = Finder::new(SIG_PDF);
+    let sigs: Vec<(&'static [u8], Kind)> = vec![
+        (SIG_ZIP, Kind::Zip),
+        (SIG_PNG, Kind::Png),
+        (SIG_JPG, Kind::Jpg),
+        (SIG_PDF, Kind::Pdf),
+        (SIG_7Z, Kind::SevenZ),
+        (SIG_BMP, Kind::Bmp),
+        (SIG_GIF87, Kind::Gif),
+        (SIG_GIF89, Kind::Gif),
+        (SIG_RIFF, Kind::Riff),
+        (SIG_SQLITE, Kind::Sqlite),
+        (SIG_FTYP, Kind::Mp4),
+    ];
+    let finders: Vec<Finder> = sigs.iter().map(|(n, _)| Finder::new(n)).collect();
+    let max_needle = sigs.iter().map(|(n, _)| n.len()).max().unwrap_or(1);
 
     let mut hits: Vec<CarveHit> = Vec::new();
     let mut seen: HashSet<(u64, &'static str)> = HashSet::new();
@@ -281,56 +582,29 @@ pub fn carve_volume(
             combined.extend_from_slice(&tail);
             combined.extend_from_slice(&buf);
 
-            for p in f_zip.find_iter(&combined) {
-                let abs = comb_base + p as u64;
-                if abs >= chunk_start + n {
-                    break;
-                }
-                if seen.contains(&(abs, "zip")) {
-                    continue;
-                }
-                if let Some(size) = zip_size(&vol, abs, max_size, cancel) {
-                    push_hit(&mut hits, &mut seen, "zip", "zip", abs, size);
-                }
-            }
-            for p in f_png.find_iter(&combined) {
-                let abs = comb_base + p as u64;
-                if abs >= chunk_start + n {
-                    break;
-                }
-                if seen.contains(&(abs, "png")) {
-                    continue;
-                }
-                if let Some(size) = png_size(&vol, abs, max_size, cancel) {
-                    push_hit(&mut hits, &mut seen, "png", "png", abs, size);
-                }
-            }
-            for p in f_jpg.find_iter(&combined) {
-                let abs = comb_base + p as u64;
-                if abs >= chunk_start + n {
-                    break;
-                }
-                if seen.contains(&(abs, "jpg")) {
-                    continue;
-                }
-                if let Some(size) = jpg_size(&vol, abs, max_size, cancel) {
-                    push_hit(&mut hits, &mut seen, "jpg", "jpg", abs, size);
-                }
-            }
-            for p in f_pdf.find_iter(&combined) {
-                let abs = comb_base + p as u64;
-                if abs >= chunk_start + n {
-                    break;
-                }
-                if seen.contains(&(abs, "pdf")) {
-                    continue;
-                }
-                if let Some(size) = pdf_size(&vol, abs, max_size, cancel) {
-                    push_hit(&mut hits, &mut seen, "pdf", "pdf", abs, size);
+            for (i, finder) in finders.iter().enumerate() {
+                let kind = sigs[i].1;
+                for p in finder.find_iter(&combined) {
+                    let abs = comb_base + p as u64;
+                    if abs >= chunk_start + n {
+                        break;
+                    }
+                    let key_start = if kind == Kind::Mp4 {
+                        abs.saturating_sub(4)
+                    } else {
+                        abs
+                    };
+                    if seen.contains(&(key_start, kind.id())) {
+                        continue;
+                    }
+                    if let Some((kid, ext, start, size)) = validate(&vol, kind, abs, max_size, cancel)
+                    {
+                        push_hit(&mut hits, &mut seen, kid, ext, start, size);
+                    }
                 }
             }
 
-            let keep = 7.min(combined.len());
+            let keep = (max_needle.saturating_sub(1)).min(combined.len());
             tail.clear();
             tail.extend_from_slice(&combined[combined.len() - keep..]);
             done += n;
@@ -410,6 +684,7 @@ pub fn recover_hits(
                 clusters_data: 0,
                 clusters_ff: 0,
                 clusters_zero: 0,
+                bad_chunks: 0,
                 alt_reads: 0,
                 alt_path: None,
             }),

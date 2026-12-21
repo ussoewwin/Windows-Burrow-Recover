@@ -457,6 +457,66 @@ fn write_image(path: &std::path::Path) -> Vec<u8> {
     assert_eq!(zip.len(), 62);
     img[zip_off..zip_off + zip.len()].copy_from_slice(&zip);
 
+    // Known File Types test blobs (free clusters 220..225)
+    let sevenz_off = 220 * CLUSTER;
+    let mut sevenz = vec![0u8; 32];
+    sevenz[0..6].copy_from_slice(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]);
+    sevenz[7] = 4;
+    img[sevenz_off..sevenz_off + 32].copy_from_slice(&sevenz);
+
+    let bmp_off = 221 * CLUSTER;
+    let mut bmp = vec![0u8; 54];
+    bmp[0..2].copy_from_slice(b"BM");
+    bmp[2..6].copy_from_slice(&54u32.to_le_bytes());
+    bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+    bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+    img[bmp_off..bmp_off + 54].copy_from_slice(&bmp);
+
+    let gif_off = 222 * CLUSTER;
+    let mut gif: Vec<u8> = Vec::new();
+    gif.extend_from_slice(b"GIF89a");
+    gif.extend_from_slice(&1u16.to_le_bytes());
+    gif.extend_from_slice(&1u16.to_le_bytes());
+    gif.push(0x00);
+    gif.push(0);
+    gif.push(0);
+    gif.push(0x2C);
+    gif.extend_from_slice(&[0u8; 8]);
+    gif.push(0x00);
+    gif.push(0x02);
+    gif.push(0x01);
+    gif.push(0x00);
+    gif.push(0x00);
+    gif.push(0x3B);
+    assert_eq!(gif.len(), 28);
+    img[gif_off..gif_off + gif.len()].copy_from_slice(&gif);
+
+    let wav_off = 223 * CLUSTER;
+    let mut wav = vec![0u8; 44];
+    wav[0..4].copy_from_slice(b"RIFF");
+    wav[4..8].copy_from_slice(&36u32.to_le_bytes());
+    wav[8..12].copy_from_slice(b"WAVE");
+    img[wav_off..wav_off + 44].copy_from_slice(&wav);
+
+    let sqlite_off = 224 * CLUSTER;
+    let mut sql = vec![0u8; 512];
+    sql[0..16].copy_from_slice(b"SQLite format 3\x00");
+    sql[16..18].copy_from_slice(&512u16.to_be_bytes());
+    sql[28..32].copy_from_slice(&1u32.to_be_bytes());
+    img[sqlite_off..sqlite_off + 512].copy_from_slice(&sql);
+
+    let mp4_off = 225 * CLUSTER;
+    let mut mp4: Vec<u8> = Vec::new();
+    mp4.extend_from_slice(&16u32.to_be_bytes());
+    mp4.extend_from_slice(b"ftyp");
+    mp4.extend_from_slice(b"isom");
+    mp4.extend_from_slice(&[0u8; 4]);
+    mp4.extend_from_slice(&8u32.to_be_bytes());
+    mp4.extend_from_slice(b"free");
+    mp4.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0]);
+    assert_eq!(mp4.len(), 32);
+    img[mp4_off..mp4_off + mp4.len()].copy_from_slice(&mp4);
+
     std::fs::write(path, &img).unwrap();
     pattern
 }
@@ -533,8 +593,8 @@ fn synthetic_ntfs_scan_recover_carve() {
         .filter(|e| !e.is_dir && (e.resident || !e.runs.is_empty()))
         .cloned()
         .collect();
-    let report =
-        recover::recover_entries(img, &entries, &out_dir, &cancel, &|_| {}).expect("recover ok");
+    let report = recover::recover_entries(img, &entries, &out_dir, false, &cancel, &|_| {})
+        .expect("recover ok");
     assert!(report.errors.is_empty(), "errors={:?}", report.errors);
     assert_eq!(report.files.len(), 5);
 
@@ -578,6 +638,24 @@ fn synthetic_ntfs_scan_recover_carve() {
     assert_eq!(rec_reused.clusters_data, 1);
     assert!(std::fs::read(&rec_reused.path).unwrap().iter().all(|&b| b == 0x5A));
 
+    // Preserve folder tree: docs\deleted.txt goes to out_tree\docs\deleted.txt
+    let out_tree = dir.join("out_tree");
+    let one: Vec<MftEntry> = res
+        .entries
+        .iter()
+        .filter(|e| e.name == "deleted.txt")
+        .cloned()
+        .collect();
+    let rtree = recover::recover_entries(img, &one, &out_tree, true, &cancel, &|_| {})
+        .expect("tree recover ok");
+    assert_eq!(rtree.files.len(), 1);
+    let tp = std::path::PathBuf::from(&rtree.files[0].path);
+    assert!(
+        rtree.files[0].path.ends_with(r"docs\deleted.txt"),
+        "tree path {:?}",
+        tp
+    );
+
     // -------------------------------------------------------------- carve
     let cres =
         carve::carve_volume(img, true, 16 * 1024 * 1024, &cancel, &|_| {}).expect("carve ok");
@@ -587,8 +665,29 @@ fn synthetic_ntfs_scan_recover_carve() {
     let zip = cres.hits.iter().find(|h| h.kind == "zip").expect("zip hit");
     assert_eq!(zip.start, 210 * CLUSTER as u64);
     assert_eq!(zip.size, 62);
-    // No false positives from the erased clusters or normal data.
-    assert!(cres.hits.iter().all(|h| h.kind == "png" || h.kind == "zip"));
+    for (kind, start, size) in [
+        ("7z", 220 * CLUSTER as u64, 32u64),
+        ("bmp", 221 * CLUSTER as u64, 54),
+        ("gif", 222 * CLUSTER as u64, 28),
+        ("riff", 223 * CLUSTER as u64, 44),
+        ("sqlite", 224 * CLUSTER as u64, 512),
+        ("mp4", 225 * CLUSTER as u64, 24),
+    ] {
+        let h = cres.hits.iter().find(|h| h.kind == kind).unwrap_or_else(|| {
+            panic!(
+                "missing {} hit: {:?}",
+                kind,
+                cres.hits.iter().map(|h| (h.kind, h.start, h.size)).collect::<Vec<_>>()
+            )
+        });
+        assert_eq!(h.start, start, "{} start", kind);
+        assert_eq!(h.size, size, "{} size", kind);
+    }
+    // No unexpected kinds from the erased clusters or normal data.
+    assert!(cres
+        .hits
+        .iter()
+        .all(|h| matches!(h.kind, "png" | "zip" | "7z" | "bmp" | "gif" | "riff" | "sqlite" | "mp4")));
 
     let carved_dir = dir.join("carved");
     let crep = carve::recover_hits(img, &[png.clone(), zip.clone()], &carved_dir, &cancel, &|_| {})

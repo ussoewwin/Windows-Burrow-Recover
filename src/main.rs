@@ -100,8 +100,14 @@ fn run_probe(args: &[String]) -> i32 {
                 let out = std::env::temp_dir().join("dr_probe_out");
                 let _ = std::fs::create_dir_all(&out);
                 let c2 = AtomicBool::new(false);
-                match recover::recover_entries(&vol, std::slice::from_ref(e), &out, &c2, &|_| {})
-                {
+                match recover::recover_entries(
+                    &vol,
+                    std::slice::from_ref(e),
+                    &out,
+                    true,
+                    &c2,
+                    &|_| {},
+                ) {
                     Ok(rep) => {
                         for f in &rep.files {
                             say(format!(

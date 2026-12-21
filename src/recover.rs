@@ -4,6 +4,11 @@
 //! While reading, each cluster is classified as holding data (0), erased 0xFF
 //! (1) or erased 0x00 (2); the resulting survival ratio exposes whether TRIM
 //! has already reclaimed the range.
+//!
+//! Read failures (bad sectors) are retried three times; if the chunk still
+//! cannot be read it is re-read through the alternate raw paths and, if that
+//! also fails, filled with 0x00 and counted as a bad chunk so recovery of the
+//! remaining data continues.
 
 use std::fs::File;
 use std::io::Write;
@@ -28,6 +33,8 @@ pub struct RecoveredFile {
     pub clusters_data: u64,
     pub clusters_ff: u64,
     pub clusters_zero: u64,
+    /// Chunks that could not be read at all and were filled with 0x00.
+    pub bad_chunks: u64,
     /// Number of chunks where an alternate read path returned more data.
     pub alt_reads: u64,
     /// Name of the last alternate path that improved a read.
@@ -132,11 +139,58 @@ pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{}_{}", std::process::id(), name))
 }
 
+/// Destination directory for an entry. When `preserve_tree` is set the
+/// reconstructed full path is mirrored below `out_dir` (drive prefix removed,
+/// each component sanitized). Falls back to `out_dir` for root-level files or
+/// overlong paths.
+fn dest_dir_for(e: &MftEntry, out_dir: &Path, preserve_tree: bool) -> PathBuf {
+    if !preserve_tree {
+        return out_dir.to_path_buf();
+    }
+    let p = e.full_path.trim();
+    if p.is_empty() {
+        return out_dir.to_path_buf();
+    }
+    let mut s = p;
+    let b = s.as_bytes();
+    if b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'\\' || b[2] == b'/')
+    {
+        s = &s[3..];
+    }
+    let comps: Vec<String> = s
+        .split(['\\', '/'])
+        .filter(|x| !x.is_empty())
+        .map(|c| {
+            let cc = sanitize_name(c);
+            if cc == "." || cc == ".." {
+                "_".to_string()
+            } else {
+                cc
+            }
+        })
+        .collect();
+    if comps.len() <= 1 {
+        return out_dir.to_path_buf();
+    }
+    let mut dir = out_dir.to_path_buf();
+    for c in &comps[..comps.len() - 1] {
+        dir.push(c);
+        if dir.as_os_str().len() > 230 {
+            return out_dir.to_path_buf();
+        }
+    }
+    dir
+}
+
 /// Recover the given MFT entries (deleted files) into `out_dir`.
 pub fn recover_entries(
     volume_path: &str,
     entries: &[MftEntry],
     out_dir: &Path,
+    preserve_tree: bool,
     cancel: &AtomicBool,
     progress: &dyn Fn(RecoverProgress),
 ) -> Result<RecoverReport, String> {
@@ -166,7 +220,16 @@ pub fn recover_entries(
             continue;
         }
         let base_name = sanitize_name(&e.name);
-        let dest = unique_path(out_dir, &base_name);
+        let dest_dir = dest_dir_for(e, out_dir, preserve_tree);
+        if dest_dir.as_path() != out_dir {
+            if let Err(err) = std::fs::create_dir_all(&dest_dir) {
+                report
+                    .errors
+                    .push((e.name.clone(), format!("{}: {}", dest_dir.display(), err)));
+                continue;
+            }
+        }
+        let dest = unique_path(&dest_dir, &base_name);
 
         if e.resident {
             let n = (e.size as usize).min(e.resident_data.len());
@@ -180,6 +243,7 @@ pub fn recover_entries(
                     clusters_data: 0,
                     clusters_ff: 0,
                     clusters_zero: 0,
+                    bad_chunks: 0,
                     alt_reads: 0,
                     alt_path: None,
                 }),
@@ -207,6 +271,7 @@ pub fn recover_entries(
             let mut clusters_data = 0u64;
             let mut clusters_ff = 0u64;
             let mut clusters_zero = 0u64;
+            let mut bad_chunks = 0u64;
             let mut alt_reads = 0u64;
             let mut alt_path: Option<String> = None;
 
@@ -224,11 +289,28 @@ pub fn recover_entries(
                             .checked_add(done_c)
                             .and_then(|v| v.checked_mul(cs))
                             .ok_or_else(|| "オフセットが範囲外です".to_string())?;
-                        vol.read_exact_at(off, &mut buf)
-                            .map_err(|err| format!("読み取りエラー: {}", err))?;
-                        if let Some(name) = vol.try_alternates(off, &mut buf, cs as usize) {
-                            alt_reads += 1;
-                            alt_path = Some(name);
+                        let mut ok = false;
+                        for _ in 0..3 {
+                            if vol.read_exact_at(off, &mut buf).is_ok() {
+                                ok = true;
+                                break;
+                            }
+                        }
+                        if ok {
+                            if let Some(name) = vol.try_alternates(off, &mut buf, cs as usize) {
+                                alt_reads += 1;
+                                alt_path = Some(name);
+                            }
+                        } else {
+                            for b in buf.iter_mut() {
+                                *b = 0;
+                            }
+                            if let Some(name) = vol.try_alternates(off, &mut buf, cs as usize) {
+                                alt_reads += 1;
+                                alt_path = Some(name);
+                            } else {
+                                bad_chunks += 1;
+                            }
                         }
                     }
                     let valid_clusters = if remaining < bytes {
@@ -268,6 +350,7 @@ pub fn recover_entries(
                 clusters_data,
                 clusters_ff,
                 clusters_zero,
+                bad_chunks,
                 alt_reads,
                 alt_path,
             })
