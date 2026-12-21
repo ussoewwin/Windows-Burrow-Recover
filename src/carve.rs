@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use memchr::memmem::{self, Finder};
 
 use crate::recover::{unique_path, RecoverProgress, RecoveredFile, RecoverReport};
-use crate::scan::{open_and_boot, read_bitmap, read_mft_runlist, CANCELLED};
+use crate::scan::{read_bitmap, read_mft_runlist, CANCELLED};
 use crate::volume::Volume;
 
 pub const MAX_CARVE_HITS: usize = 4000;
@@ -522,26 +522,16 @@ fn push_hit(
     }
 }
 
-pub fn carve_volume(
-    volume_path: &str,
-    free_only: bool,
+/// Core carving over explicit runs expressed in units of `unit` bytes.
+pub fn carve_runs(
+    vol: &Volume,
+    unit: u64,
+    runs: &[(u64, u64)],
     max_size: u64,
     cancel: &AtomicBool,
     progress: &dyn Fn(CarveProgress),
 ) -> Result<CarveResult, String> {
-    let (vol, boot) = open_and_boot(volume_path)?;
-    let runs: Vec<(u64, u64)> = if free_only {
-        let mft_runs = read_mft_runlist(&vol, &boot)?;
-        let bitmap = read_bitmap(&vol, &boot, &mft_runs)?;
-        free_cluster_runs(&bitmap, boot.total_clusters)
-    } else {
-        vec![(0, boot.total_clusters)]
-    };
-    let total_bytes: u64 = runs
-        .iter()
-        .map(|(_, c)| c.saturating_mul(boot.cluster_size))
-        .sum();
-
+    let total_bytes: u64 = runs.iter().map(|(_, c)| c.saturating_mul(unit)).sum();
     let sigs: Vec<(&'static [u8], Kind)> = vec![
         (SIG_ZIP, Kind::Zip),
         (SIG_PNG, Kind::Png),
@@ -564,9 +554,9 @@ pub fn carve_volume(
     let chunk = 4 * 1024 * 1024u64;
     let mut tail: Vec<u8> = Vec::new();
 
-    for &(start_cluster, count) in &runs {
-        let base = start_cluster.saturating_mul(boot.cluster_size);
-        let run_bytes = count.saturating_mul(boot.cluster_size);
+    for &(start_cluster, count) in runs {
+        let base = start_cluster.saturating_mul(unit);
+        let run_bytes = count.saturating_mul(unit);
         let mut done = 0u64;
         tail.clear();
         while done < run_bytes {
@@ -597,7 +587,8 @@ pub fn carve_volume(
                     if seen.contains(&(key_start, kind.id())) {
                         continue;
                     }
-                    if let Some((kid, ext, start, size)) = validate(&vol, kind, abs, max_size, cancel)
+                    if let Some((kid, ext, start, size)) =
+                        validate(vol, kind, abs, max_size, cancel)
                     {
                         push_hit(&mut hits, &mut seen, kid, ext, start, size);
                     }
@@ -624,6 +615,29 @@ pub fn carve_volume(
     })
 }
 
+pub fn carve_volume(
+    volume_path: &str,
+    free_only: bool,
+    max_size: u64,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(CarveProgress),
+) -> Result<CarveResult, String> {
+    let (vol, fs) = crate::fsdetect::open_any(volume_path)?;
+    let unit = fs.unit_size.max(512);
+    let runs: Vec<(u64, u64)> = if fs.kind == crate::fsdetect::FsKind::Ntfs && free_only {
+        let boot = fs
+            .boot
+            .clone()
+            .ok_or_else(|| "NTFS boot information missing".to_string())?;
+        let mft_runs = read_mft_runlist(&vol, &boot)?;
+        let bitmap = read_bitmap(&vol, &boot, &mft_runs)?;
+        free_cluster_runs(&bitmap, boot.total_clusters)
+    } else {
+        vec![(0, (fs.volume_size / unit).max(1))]
+    };
+    carve_runs(&vol, unit, &runs, max_size, cancel, progress)
+}
+
 pub fn recover_hits(
     volume_path: &str,
     hits: &[CarveHit],
@@ -638,7 +652,7 @@ pub fn recover_hits(
             e
         )
     })?;
-    let (vol, _boot) = open_and_boot(volume_path)?;
+    let (vol, _fs) = crate::fsdetect::open_any(volume_path)?;
     let total = hits.len();
     let mut report = RecoverReport::default();
     let chunk = 4 * 1024 * 1024u64;

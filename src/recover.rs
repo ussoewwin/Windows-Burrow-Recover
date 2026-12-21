@@ -15,7 +15,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::scan::{open_and_boot, MftEntry, CANCELLED};
+use crate::scan::{MftEntry, CANCELLED};
 
 pub struct RecoverProgress {
     pub done: usize,
@@ -185,6 +185,89 @@ fn dest_dir_for(e: &MftEntry, out_dir: &Path, preserve_tree: bool) -> PathBuf {
     dir
 }
 
+
+/// Recover a raw byte range (raw file-search entries from non-NTFS volumes).
+fn recover_byte_range(
+    vol: &crate::volume::Volume,
+    dest: &Path,
+    base_name: &str,
+    start: u64,
+    total_len: u64,
+    cs: u64,
+    cancel: &AtomicBool,
+) -> Result<RecoveredFile, String> {
+    let mut f = File::create(dest).map_err(|err| format!("{}: {}", dest.display(), err))?;
+    let mut remaining = total_len;
+    let mut pos = start;
+    let chunk = 4 * 1024 * 1024u64;
+    let mut clusters_total = 0u64;
+    let mut clusters_data = 0u64;
+    let mut clusters_ff = 0u64;
+    let mut clusters_zero = 0u64;
+    let mut bad_chunks = 0u64;
+    let mut alt_reads = 0u64;
+    let mut alt_path: Option<String> = None;
+    while remaining > 0 {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED.to_string());
+        }
+        let n = chunk.min(remaining) as usize;
+        let mut buf = vec![0u8; n];
+        let mut ok = false;
+        for _ in 0..3 {
+            if vol.read_exact_at(pos, &mut buf).is_ok() {
+                ok = true;
+                break;
+            }
+        }
+        if ok {
+            if let Some(name) = vol.try_alternates(pos, &mut buf, cs as usize) {
+                alt_reads += 1;
+                alt_path = Some(name);
+            }
+        } else {
+            for b in buf.iter_mut() {
+                *b = 0;
+            }
+            if let Some(name) = vol.try_alternates(pos, &mut buf, cs as usize) {
+                alt_reads += 1;
+                alt_path = Some(name);
+            } else {
+                bad_chunks += 1;
+            }
+        }
+        let mut off = 0usize;
+        while off + cs as usize <= n {
+            let blk = &buf[off..off + cs as usize];
+            clusters_total += 1;
+            match classify_cluster(blk) {
+                0 => clusters_data += 1,
+                1 => clusters_ff += 1,
+                _ => clusters_zero += 1,
+            }
+            off += cs as usize;
+        }
+        f.write_all(&buf)
+            .map_err(|err| format!("書き込みエラー: {}", err))?;
+        remaining -= n as u64;
+        pos += n as u64;
+    }
+    f.flush().map_err(|err| format!("書き込みエラー: {}", err))?;
+    Ok(RecoveredFile {
+        name: base_name.to_string(),
+        path: dest.to_string_lossy().to_string(),
+        size: total_len,
+        resident: false,
+        clusters_total,
+        clusters_data,
+        clusters_ff,
+        clusters_zero,
+        bad_chunks,
+        alt_reads,
+        alt_path,
+    })
+}
+
 /// Recover the given MFT entries (deleted files) into `out_dir`.
 pub fn recover_entries(
     volume_path: &str,
@@ -201,8 +284,8 @@ pub fn recover_entries(
             e
         )
     })?;
-    let (vol, boot) = open_and_boot(volume_path)?;
-    let cs = boot.cluster_size.max(1);
+    let (vol, fs) = crate::fsdetect::open_any(volume_path)?;
+    let cs = fs.unit_size.max(1);
     let chunk_clusters = (4 * 1024 * 1024u64 / cs).max(1);
     let total = entries.len();
     let mut report = RecoverReport::default();
@@ -250,6 +333,29 @@ pub fn recover_entries(
                 Err(err) => report
                     .errors
                     .push((e.name.clone(), format!("{}: {}", dest.display(), err))),
+            }
+            continue;
+        }
+
+        if let Some(bs) = e.byte_start {
+            let res = recover_byte_range(
+                &vol,
+                &dest,
+                &base_name,
+                bs,
+                e.byte_len.min(e.size),
+                cs,
+                cancel,
+            );
+            match res {
+                Ok(rf) => report.files.push(rf),
+                Err(err) => {
+                    if err == CANCELLED {
+                        return Err(err);
+                    }
+                    let _ = std::fs::remove_file(&dest);
+                    report.errors.push((e.name.clone(), err));
+                }
             }
             continue;
         }

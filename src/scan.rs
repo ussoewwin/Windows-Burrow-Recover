@@ -42,6 +42,9 @@ pub struct MftEntry {
     /// From $Bitmap: Some(true) = every cluster of the file is currently free,
     /// Some(false) = at least one cluster is allocated again (reused), None = unknown.
     pub clusters_free: Option<bool>,
+    /// Raw byte range for entries produced by raw file search (non-NTFS volumes).
+    pub byte_start: Option<u64>,
+    pub byte_len: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -94,6 +97,7 @@ struct ParsedRecord {
 
 /// Open a volume (raw device or image file), read the boot sector and
 /// configure the volume alignment / size accordingly.
+#[allow(dead_code)]
 pub fn open_and_boot(path: &str) -> Result<(Volume, BootInfo), String> {
     let mut vol = Volume::open(path)?;
     let mut buf = vec![0u8; 4096];
@@ -339,6 +343,8 @@ fn process_record(rec_raw: &[u8], record_no: u64, sector_size: usize) -> Option<
             data_compressed: false,
             data_encrypted: false,
             clusters_free: None,
+            byte_start: None,
+            byte_len: 0,
         };
         return Some(ParsedRecord {
             dir: Some(dir),
@@ -396,6 +402,8 @@ fn process_record(rec_raw: &[u8], record_no: u64, sector_size: usize) -> Option<
         data_compressed: compressed,
         data_encrypted: encrypted,
         clusters_free: None,
+        byte_start: None,
+        byte_len: 0,
     };
     Some(ParsedRecord {
         dir: None,
@@ -441,7 +449,14 @@ pub fn scan_volume(
     cancel: &AtomicBool,
     progress: &dyn Fn(ScanProgress),
 ) -> Result<ScanResult, String> {
-    let (vol, boot) = open_and_boot(path)?;
+    let (vol, fs) = crate::fsdetect::open_any(path)?;
+    if fs.kind != crate::fsdetect::FsKind::Ntfs {
+        return crate::fsother::scan_other(&vol, &fs, cancel, progress);
+    }
+    let boot = fs
+        .boot
+        .clone()
+        .ok_or_else(|| "NTFS engine requires NTFS boot information".to_string())?;
     progress(ScanProgress {
         stage: "StageMftAnalyze",
         done: 0,

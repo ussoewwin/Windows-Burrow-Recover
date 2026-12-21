@@ -1,5 +1,7 @@
 pub mod app;
 pub mod carve;
+pub mod fsdetect;
+pub mod fsother;
 pub mod i18n;
 pub mod ntfs;
 pub mod recover;
