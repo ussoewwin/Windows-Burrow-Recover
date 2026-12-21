@@ -1,0 +1,677 @@
+//! End-to-end test over a synthetic NTFS volume image (no admin rights needed).
+//! It builds a 2 MiB image with a boot sector, $MFT, $Bitmap, deleted files
+//! (non-resident / resident / erased data / reused cluster), a PNG and a ZIP
+//! in free clusters, then runs scan -> recover -> carve -> carve recover.
+
+use std::sync::atomic::AtomicBool;
+
+use datarecover::carve;
+use datarecover::recover;
+use datarecover::salvage::{self, SalvageOptions};
+use datarecover::scan::{self, MftEntry, ScanOptions};
+
+const SECTOR: usize = 512;
+const CLUSTER: usize = 4096;
+const REC: usize = 1024;
+const TOTAL_SECTORS: u64 = 4096; // 2 MiB
+const MFT_LCN: u64 = 4;
+const MFT_CLUSTERS: u64 = 8;
+const BITMAP_LCN: u64 = 20;
+
+fn enc_unsigned(v: u64) -> Vec<u8> {
+    let mut n = 1usize;
+    while n < 8 && (v >> (8 * n)) != 0 {
+        n += 1;
+    }
+    v.to_le_bytes()[..n].to_vec()
+}
+
+fn enc_signed(d: i64) -> Vec<u8> {
+    let mut n = 1usize;
+    while n < 8 {
+        let bits = 8 * n;
+        let min = -(1i64 << (bits - 1));
+        let max = (1i64 << (bits - 1)) - 1;
+        if d >= min && d <= max {
+            return d.to_le_bytes()[..n].to_vec();
+        }
+        n += 1;
+    }
+    d.to_le_bytes().to_vec()
+}
+
+fn encode_runlist(runs: &[(Option<u64>, u64)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut prev: i64 = 0;
+    for (lcn, count) in runs {
+        let cb = enc_unsigned(*count);
+        match lcn {
+            None => {
+                out.push(cb.len() as u8);
+                out.extend_from_slice(&cb);
+            }
+            Some(l) => {
+                let delta = *l as i64 - prev;
+                prev = *l as i64;
+                let db = enc_signed(delta);
+                out.push(((db.len() as u8) << 4) | (cb.len() as u8));
+                out.extend_from_slice(&cb);
+                out.extend_from_slice(&db);
+            }
+        }
+    }
+    out.push(0);
+    out
+}
+
+fn attr_resident(attr_type: u32, name: &str, value: &[u8]) -> Vec<u8> {
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let name_off = 24usize;
+    let value_off = (name_off + units.len() * 2 + 7) & !7;
+    let mut len = value_off + value.len();
+    len = (len + 7) & !7;
+    let mut a = vec![0u8; len];
+    a[0..4].copy_from_slice(&attr_type.to_le_bytes());
+    a[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+    a[8] = 0;
+    a[9] = units.len() as u8;
+    a[10..12].copy_from_slice(&(name_off as u16).to_le_bytes());
+    a[16..20].copy_from_slice(&(value.len() as u32).to_le_bytes());
+    a[20..22].copy_from_slice(&(value_off as u16).to_le_bytes());
+    for (i, u) in units.iter().enumerate() {
+        a[name_off + i * 2..name_off + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+    }
+    a[value_off..value_off + value.len()].copy_from_slice(value);
+    a
+}
+
+fn attr_nonresident(
+    attr_type: u32,
+    name: &str,
+    runs: &[(Option<u64>, u64)],
+    real_size: u64,
+    allocated: u64,
+) -> Vec<u8> {
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let name_off = 64usize;
+    let run_off = (name_off + units.len() * 2 + 7) & !7;
+    let rl = encode_runlist(runs);
+    let mut len = run_off + rl.len();
+    len = (len + 7) & !7;
+    let mut a = vec![0u8; len];
+    a[0..4].copy_from_slice(&attr_type.to_le_bytes());
+    a[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+    a[8] = 1;
+    a[9] = units.len() as u8;
+    a[10..12].copy_from_slice(&(name_off as u16).to_le_bytes());
+    a[32..34].copy_from_slice(&(run_off as u16).to_le_bytes());
+    a[40..48].copy_from_slice(&allocated.to_le_bytes());
+    a[48..56].copy_from_slice(&real_size.to_le_bytes());
+    a[56..64].copy_from_slice(&real_size.to_le_bytes());
+    for (i, u) in units.iter().enumerate() {
+        a[name_off + i * 2..name_off + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+    }
+    a[run_off..run_off + rl.len()].copy_from_slice(&rl);
+    a
+}
+
+fn attr_nonresident_vcn(
+    attr_type: u32,
+    name: &str,
+    runs: &[(Option<u64>, u64)],
+    real_size: u64,
+    allocated: u64,
+    start_vcn: u64,
+) -> Vec<u8> {
+    let mut a = attr_nonresident(attr_type, name, runs, real_size, allocated);
+    a[16..24].copy_from_slice(&start_vcn.to_le_bytes());
+    a
+}
+
+fn file_name_value(
+    parent: u64,
+    parent_seq: u16,
+    name: &str,
+    ns: u8,
+    real_size: u64,
+    allocated: u64,
+    flags: u32,
+    times: [u64; 4],
+) -> Vec<u8> {
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let mut v = vec![0u8; 0x42 + units.len() * 2];
+    let pref: u64 = (parent & 0x0000_FFFF_FFFF_FFFF) | ((parent_seq as u64) << 48);
+    v[0..8].copy_from_slice(&pref.to_le_bytes());
+    for i in 0..4 {
+        v[8 + i * 8..16 + i * 8].copy_from_slice(&times[i].to_le_bytes());
+    }
+    v[0x28..0x30].copy_from_slice(&allocated.to_le_bytes());
+    v[0x30..0x38].copy_from_slice(&real_size.to_le_bytes());
+    v[0x38..0x3C].copy_from_slice(&flags.to_le_bytes());
+    v[0x40] = units.len() as u8;
+    v[0x41] = ns;
+    for (i, u) in units.iter().enumerate() {
+        v[0x42 + i * 2..0x42 + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+    }
+    v
+}
+
+fn build_mft_record(record_no: u32, seq: u16, flags: u16, attrs: Vec<Vec<u8>>) -> Vec<u8> {
+    let mut rec = vec![0u8; REC];
+    rec[0..4].copy_from_slice(b"FILE");
+    rec[4..6].copy_from_slice(&48u16.to_le_bytes()); // usa_ofs
+    rec[6..8].copy_from_slice(&3u16.to_le_bytes()); // usa_count (2 sectors + 1)
+    rec[0x10..0x12].copy_from_slice(&seq.to_le_bytes());
+    rec[0x12..0x14].copy_from_slice(&1u16.to_le_bytes());
+    rec[0x14..0x16].copy_from_slice(&56u16.to_le_bytes()); // first attr offset
+    rec[0x16..0x18].copy_from_slice(&flags.to_le_bytes());
+    rec[0x1C..0x20].copy_from_slice(&(REC as u32).to_le_bytes());
+    rec[0x28..0x2A].copy_from_slice(&1u16.to_le_bytes());
+    rec[0x2C..0x30].copy_from_slice(&record_no.to_le_bytes());
+    let mut pos = 56usize;
+    for a in attrs {
+        assert!(pos + a.len() <= 500, "record {} attrs overflow", record_no);
+        rec[pos..pos + a.len()].copy_from_slice(&a);
+        pos += a.len();
+    }
+    rec[pos..pos + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    pos += 4;
+    let used = (pos + 7) & !7;
+    rec[0x18..0x1C].copy_from_slice(&(used as u32).to_le_bytes());
+    // Apply the update sequence array.
+    let usn = [0x11u8, 0x22u8];
+    let t0 = [rec[510], rec[511]];
+    let t1 = [rec[1022], rec[1023]];
+    rec[48..50].copy_from_slice(&usn);
+    rec[50..52].copy_from_slice(&t0);
+    rec[52..54].copy_from_slice(&t1);
+    rec[510..512].copy_from_slice(&usn);
+    rec[1022..1024].copy_from_slice(&usn);
+    rec
+}
+
+fn fn_attr(
+    parent: u64,
+    parent_seq: u16,
+    name: &str,
+    ns: u8,
+    real_size: u64,
+    allocated: u64,
+    flags: u32,
+) -> Vec<u8> {
+    let times = [133_000_000_000_000_000u64; 4];
+    attr_resident(
+        0x30,
+        "",
+        &file_name_value(parent, parent_seq, name, ns, real_size, allocated, flags, times),
+    )
+}
+
+fn build_boot() -> Vec<u8> {
+    let mut b = vec![0u8; 4096];
+    b[3..11].copy_from_slice(b"NTFS    ");
+    b[11..13].copy_from_slice(&(SECTOR as u16).to_le_bytes());
+    b[13] = (CLUSTER / SECTOR) as u8;
+    b[0x28..0x30].copy_from_slice(&TOTAL_SECTORS.to_le_bytes());
+    b[0x30..0x38].copy_from_slice(&MFT_LCN.to_le_bytes());
+    b[0x40] = (-10i8) as u8; // 2^10 = 1024 bytes
+    b[0x44] = 1; // one cluster
+    b[0x48..0x50].copy_from_slice(&0x1234_5678_9ABC_DEF0u64.to_le_bytes());
+    b
+}
+
+fn write_image(path: &std::path::Path) -> Vec<u8> {
+    let mut img = vec![0u8; (TOTAL_SECTORS as usize) * SECTOR];
+    let boot = build_boot();
+    img[..512].copy_from_slice(&boot[..512]);
+
+    let mft_base = MFT_LCN as usize * CLUSTER;
+    let put_rec = |img: &mut Vec<u8>, no: usize, rec: &[u8]| {
+        let off = mft_base + no * REC;
+        img[off..off + REC].copy_from_slice(rec);
+    };
+
+    // 0: $MFT
+    put_rec(
+        &mut img,
+        0,
+        &build_mft_record(
+            0,
+            1,
+            0x01,
+            vec![
+                fn_attr(5, 1, "$MFT", 3, 32768, 32768, 0),
+                attr_nonresident(
+                    0x80,
+                    "",
+                    &[(Some(MFT_LCN), MFT_CLUSTERS)],
+                    32768,
+                    32768,
+                ),
+            ],
+        ),
+    );
+    // 5: root directory
+    put_rec(
+        &mut img,
+        5,
+        &build_mft_record(5, 1, 0x03, vec![fn_attr(5, 1, ".", 3, 0, 0, 0x1000_0000)]),
+    );
+    // 6: $Bitmap
+    put_rec(
+        &mut img,
+        6,
+        &build_mft_record(
+            6,
+            1,
+            0x01,
+            vec![
+                fn_attr(5, 1, "$Bitmap", 3, 64, 4096, 0),
+                attr_nonresident(0x80, "", &[(Some(BITMAP_LCN), 1)], 64, 4096),
+            ],
+        ),
+    );
+    // 16: active directory "docs"
+    put_rec(
+        &mut img,
+        16,
+        &build_mft_record(
+            16,
+            5,
+            0x03,
+            vec![fn_attr(5, 1, "docs", 3, 0, 0, 0x1000_0000)],
+        ),
+    );
+    // 17: deleted file "deleted.txt" (non-resident, 2 clusters at LCN 100)
+    put_rec(
+        &mut img,
+        17,
+        &build_mft_record(
+            17,
+            7,
+            0x00,
+            vec![
+                fn_attr(16, 5, "deleted.txt", 3, 5000, 8192, 0x20),
+                attr_nonresident(0x80, "", &[(Some(100), 2)], 5000, 8192),
+            ],
+        ),
+    );
+    // 18: deleted small resident file "note.txt"
+    put_rec(
+        &mut img,
+        18,
+        &build_mft_record(
+            18,
+            8,
+            0x00,
+            vec![
+                fn_attr(16, 5, "note.txt", 1, 11, 11, 0x20),
+                attr_resident(0x80, "", b"hello world"),
+            ],
+        ),
+    );
+    // 19: active file "alive.bin" (must not be listed)
+    put_rec(
+        &mut img,
+        19,
+        &build_mft_record(
+            19,
+            9,
+            0x01,
+            vec![
+                fn_attr(16, 5, "alive.bin", 3, 100, 4096, 0x20),
+                attr_nonresident(0x80, "", &[(Some(150), 1)], 100, 4096),
+            ],
+        ),
+    );
+    // 20: deleted directory "olddir"
+    put_rec(
+        &mut img,
+        20,
+        &build_mft_record(
+            20,
+            3,
+            0x02,
+            vec![fn_attr(5, 1, "olddir", 3, 0, 0, 0x1000_0000)],
+        ),
+    );
+    // 21: deleted file inside deleted directory; its data cluster is all 0x00 (erased)
+    put_rec(
+        &mut img,
+        21,
+        &build_mft_record(
+            21,
+            4,
+            0x00,
+            vec![
+                fn_attr(20, 3, "child.dat", 3, 4096, 4096, 0x20),
+                attr_nonresident(0x80, "", &[(Some(102), 1)], 4096, 4096),
+            ],
+        ),
+    );
+    // 22: deleted file whose cluster is marked used again in $Bitmap
+    put_rec(
+        &mut img,
+        22,
+        &build_mft_record(
+            22,
+            6,
+            0x00,
+            vec![
+                fn_attr(16, 5, "reused.bin", 3, 4096, 4096, 0x20),
+                attr_nonresident(0x80, "", &[(Some(30), 1)], 4096, 4096),
+            ],
+        ),
+    );
+
+    // 23: deleted file whose $DATA runlist is split across an extension record (24).
+    let split_seq = 10u16;
+    put_rec(
+        &mut img,
+        23,
+        &build_mft_record(
+            23,
+            split_seq,
+            0x00,
+            vec![
+                fn_attr(16, 5, "split.bin", 3, 8192, 8192, 0x20),
+                attr_nonresident_vcn(0x80, "", &[(Some(110), 1)], 8192, 8192, 0),
+            ],
+        ),
+    );
+    let mut ext = build_mft_record(
+        24,
+        split_seq,
+        0x00,
+        vec![attr_nonresident_vcn(
+            0x80,
+            "",
+            &[(Some(111), 1)],
+            8192,
+            8192,
+            1,
+        )],
+    );
+    let base_ref: u64 = 23u64 | ((split_seq as u64) << 48);
+    ext[0x20..0x28].copy_from_slice(&base_ref.to_le_bytes());
+    put_rec(&mut img, 24, &ext);
+
+    // $Bitmap: clusters 0..=20 used, cluster 30 used, everything else free.
+    let bm_off = BITMAP_LCN as usize * CLUSTER;
+    img[bm_off] = 0xFF;
+    img[bm_off + 1] = 0xFF;
+    img[bm_off + 2] = 0x1F;
+    img[bm_off + 3] = 0x40; // cluster 30
+
+    // Deleted file data: bytes 1..=251 repeating.
+    let pattern: Vec<u8> = (0..8192).map(|i| (i % 251) as u8 + 1).collect();
+    img[100 * CLUSTER..100 * CLUSTER + 8192].copy_from_slice(&pattern);
+
+    // Cluster 102 stays all 0x00 (erased data).
+    // Cluster 30: some data (reused).
+    img[30 * CLUSTER..30 * CLUSTER + 4096].fill(0x5A);
+    // Cluster 150 (alive.bin).
+    img[150 * CLUSTER..150 * CLUSTER + 4096].fill(0x33);
+    // Clusters 110/111 (split.bin fragments).
+    for i in 0..4096usize {
+        img[110 * CLUSTER + i] = (i % 200) as u8 + 1;
+        img[111 * CLUSTER + i] = (i % 150) as u8 + 101;
+    }
+
+    // Fake PNG at cluster 200 (total 61 bytes).
+    let png_off = 200 * CLUSTER;
+    let mut png: Vec<u8> = Vec::new();
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    png.extend_from_slice(&13u32.to_be_bytes());
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&[0u8; 13]);
+    png.extend_from_slice(&[0u8; 4]); // CRC placeholder
+    png.extend_from_slice(&4u32.to_be_bytes());
+    png.extend_from_slice(b"IDAT");
+    png.extend_from_slice(&[1, 2, 3, 4]);
+    png.extend_from_slice(&[0u8; 4]);
+    png.extend_from_slice(&0u32.to_be_bytes());
+    png.extend_from_slice(b"IEND");
+    png.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
+    assert_eq!(png.len(), 61);
+    img[png_off..png_off + png.len()].copy_from_slice(&png);
+
+    // Fake ZIP at cluster 210 (total 62 bytes: 30 LFH + "a.txt" + "hello" + 22 EOCD).
+    let zip_off = 210 * CLUSTER;
+    let mut zip: Vec<u8> = Vec::new();
+    zip.extend_from_slice(b"PK\x03\x04");
+    zip.extend_from_slice(&20u16.to_le_bytes()); // version
+    zip.extend_from_slice(&0u16.to_le_bytes()); // flags
+    zip.extend_from_slice(&0u16.to_le_bytes()); // method: store
+    zip.extend_from_slice(&0u16.to_le_bytes()); // time
+    zip.extend_from_slice(&0u16.to_le_bytes()); // date
+    zip.extend_from_slice(&0u32.to_le_bytes()); // crc
+    zip.extend_from_slice(&5u32.to_le_bytes()); // comp size
+    zip.extend_from_slice(&5u32.to_le_bytes()); // uncomp size
+    zip.extend_from_slice(&5u16.to_le_bytes()); // fn len
+    zip.extend_from_slice(&0u16.to_le_bytes()); // extra len
+    zip.extend_from_slice(b"a.txt");
+    zip.extend_from_slice(b"hello");
+    zip.extend_from_slice(b"PK\x05\x06");
+    zip.extend_from_slice(&[0u8; 18]);
+    assert_eq!(zip.len(), 62);
+    img[zip_off..zip_off + zip.len()].copy_from_slice(&zip);
+
+    std::fs::write(path, &img).unwrap();
+    pattern
+}
+
+#[test]
+fn synthetic_ntfs_scan_recover_carve() {
+    let dir = std::env::temp_dir().join(format!("wdr_engine_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img_path = dir.join("vol.img");
+    let pattern = write_image(&img_path);
+    let img = img_path.to_str().unwrap();
+    let cancel = AtomicBool::new(false);
+
+    // ---------------------------------------------------------------- scan
+    let res = scan::scan_volume(img, &ScanOptions { check_bitmap: true }, &cancel, &|_| {})
+        .expect("scan should succeed");
+    assert_eq!(res.boot.cluster_size, CLUSTER as u64);
+    assert_eq!(res.boot.mft_record_size, REC as u32);
+    assert_eq!(res.total_records, 32);
+    assert_eq!(res.scanned_records, 32);
+
+    let names: Vec<&str> = res.entries.iter().map(|e| e.name.as_str()).collect();
+    assert!(names.contains(&"deleted.txt"), "names={:?}", names);
+    assert!(names.contains(&"note.txt"));
+    assert!(names.contains(&"child.dat"));
+    assert!(names.contains(&"reused.bin"));
+    assert!(names.contains(&"olddir"));
+    assert!(names.contains(&"split.bin"), "names={:?}", names);
+    assert!(!names.contains(&"alive.bin"), "active files must not be listed");
+    assert_eq!(res.entries.len(), 6, "names={:?}", names);
+
+    let split = res.entries.iter().find(|e| e.name == "split.bin").unwrap();
+    assert_eq!(split.size, 8192);
+    assert_eq!(split.runs.len(), 2, "extension record runlist not merged");
+    assert_eq!(split.runs[0].lcn, Some(110));
+    assert_eq!(split.runs[1].lcn, Some(111));
+    assert_eq!(split.runs[1].clusters, 1);
+
+    let del = res.entries.iter().find(|e| e.name == "deleted.txt").unwrap();
+    assert_eq!(del.size, 5000);
+    assert_eq!(del.allocated, 8192);
+    assert_eq!(del.parent_record, 16);
+    assert_eq!(del.full_path, "docs\\deleted.txt");
+    assert!(!del.resident);
+    assert_eq!(del.runs.len(), 1);
+    assert_eq!(del.runs[0].lcn, Some(100));
+    assert_eq!(del.runs[0].clusters, 2);
+    assert_eq!(del.clusters_free, Some(true));
+    assert_eq!(del.modified, 133_000_000_000_000_000);
+
+    let note = res.entries.iter().find(|e| e.name == "note.txt").unwrap();
+    assert!(note.resident);
+    assert_eq!(note.resident_data, b"hello world");
+    assert_eq!(note.size, 11);
+    assert_eq!(note.full_path, "docs\\note.txt");
+    assert_eq!(note.clusters_free, None);
+
+    let child = res.entries.iter().find(|e| e.name == "child.dat").unwrap();
+    assert_eq!(child.full_path, "olddir\\child.dat");
+
+    let reused = res.entries.iter().find(|e| e.name == "reused.bin").unwrap();
+    assert_eq!(reused.clusters_free, Some(false));
+
+    let olddir = res.entries.iter().find(|e| e.name == "olddir").unwrap();
+    assert!(olddir.is_dir);
+    assert_eq!(olddir.full_path, "olddir");
+
+    // ------------------------------------------------------------ recover
+    let out_dir = dir.join("out");
+    let entries: Vec<MftEntry> = res
+        .entries
+        .iter()
+        .filter(|e| !e.is_dir && (e.resident || !e.runs.is_empty()))
+        .cloned()
+        .collect();
+    let report =
+        recover::recover_entries(img, &entries, &out_dir, &cancel, &|_| {}).expect("recover ok");
+    assert!(report.errors.is_empty(), "errors={:?}", report.errors);
+    assert_eq!(report.files.len(), 5);
+
+    let rec_split = report.files.iter().find(|f| f.name == "split.bin").unwrap();
+    assert_eq!(rec_split.size, 8192);
+    assert_eq!(rec_split.clusters_total, 2);
+    assert_eq!(rec_split.clusters_data, 2);
+    let split_bytes = std::fs::read(&rec_split.path).unwrap();
+    assert_eq!(split_bytes.len(), 8192);
+    for i in 0..4096usize {
+        assert_eq!(split_bytes[i], (i % 200) as u8 + 1);
+        assert_eq!(split_bytes[4096 + i], (i % 150) as u8 + 101);
+    }
+
+    let rec_del = report.files.iter().find(|f| f.name == "deleted.txt").unwrap();
+    assert_eq!(rec_del.size, 5000);
+    assert_eq!(rec_del.clusters_total, 2);
+    assert_eq!(rec_del.clusters_data, 2);
+    assert_eq!(rec_del.clusters_ff, 0);
+    assert_eq!(rec_del.clusters_zero, 0);
+    assert!(rec_del.survival_percent() > 99.0);
+    let got = std::fs::read(&rec_del.path).unwrap();
+    assert_eq!(got.len(), 5000);
+    assert_eq!(got.as_slice(), &pattern[..5000]);
+
+    let rec_note = report.files.iter().find(|f| f.name == "note.txt").unwrap();
+    assert!(rec_note.resident);
+    assert_eq!(std::fs::read(&rec_note.path).unwrap(), b"hello world");
+
+    let rec_child = report.files.iter().find(|f| f.name == "child.dat").unwrap();
+    assert_eq!(rec_child.clusters_total, 1);
+    assert_eq!(rec_child.clusters_data, 0);
+    assert_eq!(rec_child.clusters_zero, 1);
+    assert_eq!(rec_child.survival_percent(), 0.0);
+    let child_bytes = std::fs::read(&rec_child.path).unwrap();
+    assert_eq!(child_bytes.len(), 4096);
+    assert!(child_bytes.iter().all(|&b| b == 0));
+
+    let rec_reused = report.files.iter().find(|f| f.name == "reused.bin").unwrap();
+    assert_eq!(rec_reused.clusters_total, 1);
+    assert_eq!(rec_reused.clusters_data, 1);
+    assert!(std::fs::read(&rec_reused.path).unwrap().iter().all(|&b| b == 0x5A));
+
+    // -------------------------------------------------------------- carve
+    let cres =
+        carve::carve_volume(img, true, 16 * 1024 * 1024, &cancel, &|_| {}).expect("carve ok");
+    let png = cres.hits.iter().find(|h| h.kind == "png").expect("png hit");
+    assert_eq!(png.start, 200 * CLUSTER as u64);
+    assert_eq!(png.size, 61);
+    let zip = cres.hits.iter().find(|h| h.kind == "zip").expect("zip hit");
+    assert_eq!(zip.start, 210 * CLUSTER as u64);
+    assert_eq!(zip.size, 62);
+    // No false positives from the erased clusters or normal data.
+    assert!(cres.hits.iter().all(|h| h.kind == "png" || h.kind == "zip"));
+
+    let carved_dir = dir.join("carved");
+    let crep = carve::recover_hits(img, &[png.clone(), zip.clone()], &carved_dir, &cancel, &|_| {})
+        .expect("carve recover ok");
+    assert_eq!(crep.files.len(), 2);
+    let png_file = crep.files.iter().find(|f| f.name == png.name).unwrap();
+    assert_eq!(std::fs::read(&png_file.path).unwrap().len(), 61);
+    let zip_file = crep.files.iter().find(|f| f.name == zip.name).unwrap();
+    let zb = std::fs::read(&zip_file.path).unwrap();
+    assert_eq!(zb.len(), 62);
+    assert_eq!(&zb[..4], b"PK\x03\x04");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn carve_free_runs_bitmap() {
+    // byte0 0x03: clusters 0..=1 used, 2..=7 free
+    // byte1 0x3C: clusters 8..=9 free, 10..=13 used, 14..=15 free
+    let bitmap = [0b0000_0011u8, 0b0011_1100];
+    let runs = carve::free_cluster_runs(&bitmap, 16);
+    assert_eq!(runs, vec![(2, 8), (14, 2)]);
+}
+
+
+#[test]
+fn salvage_finds_needle_and_saves_window() {
+    use std::io::{Seek, SeekFrom, Write};
+    let dir = std::env::temp_dir().join(format!("wdr_salvage_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img_path = dir.join("vol.img");
+    write_image(&img_path);
+    let needle = b"flash_attn-2.9.2.post3";
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&img_path)
+            .unwrap();
+        f.seek(SeekFrom::Start(300 * CLUSTER as u64 + 100)).unwrap();
+        f.write_all(needle).unwrap();
+    }
+    let img = img_path.to_str().unwrap();
+    let out = dir.join("salv");
+    let cancel = AtomicBool::new(false);
+    let opts = SalvageOptions {
+        needle: "flash_attn-2.9.2.post3".to_string(),
+        passes: 2,
+        back_bytes: 1024,
+        forward_bytes: 4096,
+        free_only: true,
+        search_utf16: false,
+    };
+    let res = salvage::salvage_volume(img, &opts, &out, &cancel, &|_| {}).expect("salvage ok");
+    assert_eq!(res.saved.len(), 1, "same interval must not be saved twice");
+    assert!(res.hits >= 2, "both passes should see the needle: {}", res.hits);
+    let s = &res.saved[0];
+    assert_eq!(s.hit_offset, 300 * CLUSTER as u64 + 100);
+    let data = std::fs::read(&s.file).unwrap();
+    assert_eq!(data.len(), 1024 + 4096);
+    assert_eq!(&data[1024..1024 + needle.len()], needle);
+    assert_eq!(s.saved_bytes, data.len() as u64);
+    // UTF-16LE search as well.
+    let out2 = dir.join("salv2");
+    let opts2 = SalvageOptions {
+        needle: "MAGICWORD".to_string(),
+        passes: 1,
+        back_bytes: 64,
+        forward_bytes: 64,
+        free_only: true,
+        search_utf16: true,
+    };
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&img_path)
+        .unwrap();
+    let utf16: Vec<u8> = "MAGICWORD".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    f.seek(SeekFrom::Start(400 * CLUSTER as u64 + 8)).unwrap();
+    f.write_all(&utf16).unwrap();
+    drop(f);
+    let res2 = salvage::salvage_volume(img, &opts2, &out2, &cancel, &|_| {}).expect("salvage2 ok");
+    assert!(res2.saved.iter().any(|h| h.hit_offset == 400 * CLUSTER as u64 + 8));
+    let _ = std::fs::remove_dir_all(&dir);
+}

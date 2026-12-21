@@ -1,0 +1,12 @@
+# Rust build artifacts
+/target
+
+# User runtime settings
+settings.txt
+
+# Debug symbols
+*.pdb
+
+# Python cache
+__pycache__/
+*.pyc

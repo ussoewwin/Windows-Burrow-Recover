@@ -1,0 +1,279 @@
+//! Restore deleted MFT entries to files on disk.
+//!
+//! Every cluster is read from the raw volume regardless of $Bitmap state.
+//! While reading, each cluster is classified as holding data (0), erased 0xFF
+//! (1) or erased 0x00 (2); the resulting survival ratio exposes whether TRIM
+//! has already reclaimed the range.
+
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::scan::{open_and_boot, MftEntry, CANCELLED};
+
+pub struct RecoverProgress {
+    pub done: usize,
+    pub total: usize,
+    pub current: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct RecoveredFile {
+    pub name: String,
+    pub path: String,
+    pub size: u64,
+    pub resident: bool,
+    pub clusters_total: u64,
+    pub clusters_data: u64,
+    pub clusters_ff: u64,
+    pub clusters_zero: u64,
+}
+
+impl RecoveredFile {
+    pub fn survival_percent(&self) -> f64 {
+        if self.resident {
+            100.0
+        } else if self.clusters_total > 0 {
+            self.clusters_data as f64 * 100.0 / self.clusters_total as f64
+        } else {
+            0.0
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct RecoverReport {
+    pub files: Vec<RecoveredFile>,
+    pub errors: Vec<(String, String)>,
+}
+
+pub fn classify_cluster(blk: &[u8]) -> u8 {
+    let mut all_ff = true;
+    let mut all_zero = true;
+    for &b in blk {
+        if b != 0xFF {
+            all_ff = false;
+        }
+        if b != 0x00 {
+            all_zero = false;
+        }
+        if !all_ff && !all_zero {
+            return 0;
+        }
+    }
+    if all_ff {
+        1
+    } else if all_zero {
+        2
+    } else {
+        0
+    }
+}
+
+pub fn sanitize_name(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        if c.is_control() || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            out.push('_');
+        } else {
+            out.push(c);
+        }
+    }
+    let mut s = out.trim().to_string();
+    while s.ends_with('.') || s.ends_with(' ') {
+        s.pop();
+    }
+    if s.is_empty() {
+        s = "recovered_file".to_string();
+    }
+    if s.chars().count() > 120 {
+        if let Some(dot) = s.rfind('.') {
+            let ext = &s[dot..];
+            if ext.chars().count() <= 16 && dot > 0 {
+                let stem: String = s[..dot]
+                    .chars()
+                    .take(120usize.saturating_sub(ext.chars().count()))
+                    .collect();
+                s = format!("{}{}", stem, ext);
+            } else {
+                s = s.chars().take(120).collect();
+            }
+        } else {
+            s = s.chars().take(120).collect();
+        }
+    }
+    s
+}
+
+fn split_name(name: &str) -> (String, String) {
+    match name.rfind('.') {
+        Some(idx) if idx > 0 => (name[..idx].to_string(), name[idx..].to_string()),
+        _ => (name.to_string(), String::new()),
+    }
+}
+
+pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
+    let p = dir.join(name);
+    if !p.exists() {
+        return p;
+    }
+    let (stem, ext) = split_name(name);
+    for i in 1..100000u32 {
+        let cand = dir.join(format!("{} ({}){}", stem, i, ext));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    dir.join(format!("{}_{}", std::process::id(), name))
+}
+
+/// Recover the given MFT entries (deleted files) into `out_dir`.
+pub fn recover_entries(
+    volume_path: &str,
+    entries: &[MftEntry],
+    out_dir: &Path,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(RecoverProgress),
+) -> Result<RecoverReport, String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| {
+        format!(
+            "出力先フォルダを作成できません: {} ({})",
+            out_dir.display(),
+            e
+        )
+    })?;
+    let (vol, boot) = open_and_boot(volume_path)?;
+    let cs = boot.cluster_size.max(1);
+    let chunk_clusters = (4 * 1024 * 1024u64 / cs).max(1);
+    let total = entries.len();
+    let mut report = RecoverReport::default();
+
+    for (idx, e) in entries.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED.to_string());
+        }
+        progress(RecoverProgress {
+            done: idx,
+            total,
+            current: e.name.clone(),
+        });
+        if e.is_dir {
+            continue;
+        }
+        let base_name = sanitize_name(&e.name);
+        let dest = unique_path(out_dir, &base_name);
+
+        if e.resident {
+            let n = (e.size as usize).min(e.resident_data.len());
+            match std::fs::write(&dest, &e.resident_data[..n]) {
+                Ok(()) => report.files.push(RecoveredFile {
+                    name: base_name,
+                    path: dest.to_string_lossy().to_string(),
+                    size: n as u64,
+                    resident: true,
+                    clusters_total: 0,
+                    clusters_data: 0,
+                    clusters_ff: 0,
+                    clusters_zero: 0,
+                }),
+                Err(err) => report
+                    .errors
+                    .push((e.name.clone(), format!("{}: {}", dest.display(), err))),
+            }
+            continue;
+        }
+
+        if e.runs.is_empty() && e.size > 0 {
+            report.errors.push((
+                e.name.clone(),
+                "データランがありません（MFT レコードが上書きされた可能性があります）"
+                    .to_string(),
+            ));
+            continue;
+        }
+
+        let res: Result<RecoveredFile, String> = (|| {
+            let mut f = File::create(&dest)
+                .map_err(|err| format!("{}: {}", dest.display(), err))?;
+            let mut remaining = e.size;
+            let mut clusters_total = 0u64;
+            let mut clusters_data = 0u64;
+            let mut clusters_ff = 0u64;
+            let mut clusters_zero = 0u64;
+
+            'outer: for run in &e.runs {
+                let mut done_c: u64 = 0;
+                while done_c < run.clusters {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(CANCELLED.to_string());
+                    }
+                    let n_c = chunk_clusters.min(run.clusters - done_c);
+                    let bytes = n_c.saturating_mul(cs);
+                    let mut buf = vec![0u8; bytes as usize];
+                    if let Some(lcn) = run.lcn {
+                        let off = lcn
+                            .checked_add(done_c)
+                            .and_then(|v| v.checked_mul(cs))
+                            .ok_or_else(|| "オフセットが範囲外です".to_string())?;
+                        vol.read_exact_at(off, &mut buf)
+                            .map_err(|err| format!("読み取りエラー: {}", err))?;
+                    }
+                    let valid_clusters = if remaining < bytes {
+                        (remaining + cs - 1) / cs
+                    } else {
+                        n_c
+                    };
+                    for i in 0..valid_clusters as usize {
+                        let blk = &buf[i * cs as usize..(i + 1) * cs as usize];
+                        clusters_total += 1;
+                        match classify_cluster(blk) {
+                            0 => clusters_data += 1,
+                            1 => clusters_ff += 1,
+                            _ => clusters_zero += 1,
+                        }
+                    }
+                    let to_write = remaining.min(bytes) as usize;
+                    if to_write > 0 {
+                        f.write_all(&buf[..to_write])
+                            .map_err(|err| format!("書き込みエラー: {}", err))?;
+                        remaining -= to_write as u64;
+                    }
+                    done_c += n_c;
+                    if remaining == 0 {
+                        break 'outer;
+                    }
+                }
+            }
+            f.flush()
+                .map_err(|err| format!("書き込みエラー: {}", err))?;
+            Ok(RecoveredFile {
+                name: base_name.clone(),
+                path: dest.to_string_lossy().to_string(),
+                size: e.size,
+                resident: false,
+                clusters_total,
+                clusters_data,
+                clusters_ff,
+                clusters_zero,
+            })
+        })();
+
+        match res {
+            Ok(rf) => report.files.push(rf),
+            Err(err) => {
+                if err == CANCELLED {
+                    return Err(err);
+                }
+                let _ = std::fs::remove_file(&dest);
+                report.errors.push((e.name.clone(), err));
+            }
+        }
+    }
+    progress(RecoverProgress {
+        done: total,
+        total,
+        current: String::new(),
+    });
+    Ok(report)
+}

@@ -1,0 +1,5 @@
+# Explicit linguist mapping so the language statistics reflect this tree only.
+*.rs  linguist-language=Rust
+*.bat linguist-language=Batchfile
+*.ico binary
+*.png binary

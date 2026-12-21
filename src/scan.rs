@@ -1,0 +1,617 @@
+//! NTFS $MFT scan: enumerate deleted files and their data locations.
+//!
+//! The scanner does NOT skip a deleted entry because its clusters are marked
+//! free in $Bitmap (as they always are after deletion) — on an SSD the read is
+//! attempted unconditionally, which is what makes recovery possible while the
+//! controller still returns the old data despite TRIM.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::ntfs::{
+    self, apply_fixups, iter_attributes, parse_file_name, parse_record_header, parse_runlist,
+    AttrRef, BootInfo, DataRun, FileNameAttr, ATTR_DATA, ATTR_FILE_NAME,
+};
+use crate::volume::{drive_prefix, Volume};
+
+pub const CANCELLED: &str = "中止されました";
+
+#[derive(Clone, Debug)]
+pub struct MftEntry {
+    pub record_no: u64,
+    pub seq: u16,
+    pub is_dir: bool,
+    pub name: String,
+    pub namespace: u8,
+    pub parent_record: u64,
+    pub parent_seq: u16,
+    pub full_path: String,
+    pub size: u64,
+    pub allocated: u64,
+    pub created: u64,
+    pub modified: u64,
+    pub accessed: u64,
+    pub file_flags: u32,
+    pub resident: bool,
+    pub resident_data: Vec<u8>,
+    pub runs: Vec<DataRun>,
+    /// Starting VCN of the $DATA attribute found in the base record.
+    pub start_vcn: u64,
+    pub data_compressed: bool,
+    pub data_encrypted: bool,
+    /// From $Bitmap: Some(true) = every cluster of the file is currently free,
+    /// Some(false) = at least one cluster is allocated again (reused), None = unknown.
+    pub clusters_free: Option<bool>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ScanOptions {
+    pub check_bitmap: bool,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        ScanOptions { check_bitmap: true }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ScanProgress {
+    pub stage: &'static str,
+    pub done: u64,
+    pub total: u64,
+    pub found: usize,
+}
+
+pub struct ScanResult {
+    pub boot: BootInfo,
+    pub entries: Vec<MftEntry>,
+    pub total_records: u64,
+    pub scanned_records: u64,
+    pub volume_path: String,
+}
+
+#[derive(Clone, Debug)]
+struct DirNode {
+    name: String,
+    parent: u64,
+}
+
+#[derive(Clone, Debug)]
+struct DataSegment {
+    start_vcn: u64,
+    runs: Vec<DataRun>,
+    real_size: u64,
+    allocated_size: u64,
+}
+
+struct ParsedRecord {
+    dir: Option<DirNode>,
+    entry: Option<MftEntry>,
+    /// (base record number, $DATA segment) when this is an extension record.
+    ext: Option<(u64, DataSegment)>,
+}
+
+/// Open a volume (raw device or image file), read the boot sector and
+/// configure the volume alignment / size accordingly.
+pub fn open_and_boot(path: &str) -> Result<(Volume, BootInfo), String> {
+    let mut vol = Volume::open(path)?;
+    let mut buf = vec![0u8; 4096];
+    let n = vol
+        .read_at(0, &mut buf)
+        .map_err(|e| format!("ブートセクタ読み取りエラー: {}", e))?;
+    if n < 512 {
+        return Err("ブートセクタを読み取れません".to_string());
+    }
+    let boot = ntfs::parse_boot(&buf[..n])?;
+    vol.set_alignment(boot.bytes_per_sector as u64);
+    vol.set_size(boot.volume_size);
+    Ok((vol, boot))
+}
+
+pub fn read_mft_runlist(vol: &Volume, boot: &BootInfo) -> Result<Vec<DataRun>, String> {
+    let off = boot
+        .mft_lcn
+        .checked_mul(boot.cluster_size)
+        .ok_or_else(|| "MFT の位置が範囲外です".to_string())?;
+    let mut raw = vec![0u8; boot.mft_record_size as usize];
+    vol.read_exact_at(off, &mut raw)?;
+    let rec = apply_fixups(&raw, boot.bytes_per_sector as usize);
+    let hdr = parse_record_header(&rec)
+        .ok_or_else(|| "$MFT レコード 0 が FILE レコードではありません".to_string())?;
+    let attrs = iter_attributes(&rec, hdr.first_attr, hdr.used_size);
+    for a in attrs {
+        if a.attr_type == ATTR_DATA && a.name.is_empty() && !a.resident {
+            let runs = parse_runlist(a.runlist);
+            if !runs.is_empty() {
+                return Ok(runs);
+            }
+        }
+    }
+    Err("$MFT の $DATA ランリストを取得できません".to_string())
+}
+
+/// Read `buf.len()` bytes from a logical stream described by `runs`.
+pub fn read_stream_range(
+    vol: &Volume,
+    boot: &BootInfo,
+    runs: &[DataRun],
+    offset: u64,
+    buf: &mut [u8],
+) -> Result<(), String> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let mut remaining = buf.len() as u64;
+    let mut cur = offset;
+    let mut out_pos = 0usize;
+    let mut run_start = 0u64;
+    for r in runs {
+        let run_bytes = r.clusters.saturating_mul(boot.cluster_size);
+        let run_end = run_start.saturating_add(run_bytes);
+        if cur < run_end {
+            while cur < run_end && remaining > 0 {
+                let in_run = cur - run_start;
+                let take = remaining.min(run_bytes - in_run);
+                let dst = &mut buf[out_pos..out_pos + take as usize];
+                match r.lcn {
+                    Some(lcn) => {
+                        let phys = lcn
+                            .saturating_mul(boot.cluster_size)
+                            .saturating_add(in_run);
+                        vol.read_exact_at(phys, dst)?;
+                    }
+                    None => {
+                        for b in dst.iter_mut() {
+                            *b = 0;
+                        }
+                    }
+                }
+                cur += take;
+                out_pos += take as usize;
+                remaining -= take;
+            }
+        }
+        run_start = run_end;
+        if remaining == 0 {
+            break;
+        }
+    }
+    if remaining > 0 {
+        return Err(format!(
+            "ストリーム範囲外です (offset={}, 残り {} バイト)",
+            offset, remaining
+        ));
+    }
+    Ok(())
+}
+
+pub fn read_mft_record_at(
+    vol: &Volume,
+    boot: &BootInfo,
+    mft_runs: &[DataRun],
+    record_no: u64,
+) -> Result<Vec<u8>, String> {
+    let off = record_no
+        .checked_mul(boot.mft_record_size as u64)
+        .ok_or_else(|| "レコード番号が範囲外です".to_string())?;
+    let mut raw = vec![0u8; boot.mft_record_size as usize];
+    read_stream_range(vol, boot, mft_runs, off, &mut raw)?;
+    Ok(raw)
+}
+
+/// Read the $Bitmap (MFT record 6) into memory.
+pub fn read_bitmap(vol: &Volume, boot: &BootInfo, mft_runs: &[DataRun]) -> Result<Vec<u8>, String> {
+    let raw = read_mft_record_at(vol, boot, mft_runs, 6)?;
+    let rec = apply_fixups(&raw, boot.bytes_per_sector as usize);
+    let hdr = parse_record_header(&rec)
+        .ok_or_else(|| "$Bitmap レコードが FILE レコードではありません".to_string())?;
+    let attrs = iter_attributes(&rec, hdr.first_attr, hdr.used_size);
+    for a in attrs {
+        if a.attr_type == ATTR_DATA && a.name.is_empty() {
+            if a.resident {
+                return Ok(a.value.to_vec());
+            }
+            let size = a.real_size;
+            if size > 2 * 1024 * 1024 * 1024u64 {
+                return Err("$Bitmap が大きすぎます".to_string());
+            }
+            let runs = parse_runlist(a.runlist);
+            let mut data = vec![0u8; size as usize];
+            read_stream_range(vol, boot, &runs, 0, &mut data)?;
+            return Ok(data);
+        }
+    }
+    Err("$Bitmap に $DATA 属性がありません".to_string())
+}
+
+fn ns_rank(ns: u8) -> u8 {
+    match ns {
+        2 => 0, // DOS 8.3 name
+        0 => 1, // POSIX
+        1 => 2, // Win32
+        3 => 3, // Win32 & DOS
+        _ => 1,
+    }
+}
+
+fn name_better(cur: &Option<FileNameAttr>, cand: &FileNameAttr) -> bool {
+    match cur {
+        None => true,
+        Some(c) => {
+            let rc = ns_rank(c.namespace);
+            let rn = ns_rank(cand.namespace);
+            if rn != rc {
+                rn > rc
+            } else {
+                cand.name.len() > c.name.len()
+            }
+        }
+    }
+}
+
+fn process_record(rec_raw: &[u8], record_no: u64, sector_size: usize) -> Option<ParsedRecord> {
+    let rec = apply_fixups(rec_raw, sector_size);
+    let hdr = parse_record_header(&rec)?;
+    let attrs = iter_attributes(&rec, hdr.first_attr, hdr.used_size);
+    if hdr.base_ref != 0 {
+        // Extension record of an $ATTRIBUTE_LIST: collect its unnamed $DATA
+        // segment so the base entry's runlist can be completed after the walk.
+        let base = hdr.base_ref & 0x0000_FFFF_FFFF_FFFF;
+        let mut ext = None;
+        for a in &attrs {
+            if a.attr_type == ATTR_DATA && a.name.is_empty() && !a.resident {
+                ext = Some((
+                    base,
+                    DataSegment {
+                        start_vcn: a.start_vcn,
+                        runs: parse_runlist(a.runlist),
+                        real_size: a.real_size,
+                        allocated_size: a.allocated_size,
+                    },
+                ));
+                break;
+            }
+        }
+        return Some(ParsedRecord {
+            dir: None,
+            entry: None,
+            ext,
+        });
+    }
+
+    let mut chosen: Option<FileNameAttr> = None;
+    let mut data_attr: Option<&AttrRef> = None;
+    for a in &attrs {
+        match a.attr_type {
+            ATTR_FILE_NAME if a.resident => {
+                if let Some(f) = parse_file_name(a.value) {
+                    if name_better(&chosen, &f) {
+                        chosen = Some(f);
+                    }
+                }
+            }
+            ATTR_DATA if a.name.is_empty() => {
+                if data_attr.is_none() {
+                    data_attr = Some(a);
+                }
+            }
+            _ => {}
+        }
+    }
+    let fname = match chosen {
+        Some(f) => f,
+        None => return None,
+    };
+
+    if hdr.is_dir {
+        let dir = DirNode {
+            name: fname.name.clone(),
+            parent: fname.parent_record,
+        };
+        if hdr.in_use {
+            return Some(ParsedRecord {
+                dir: Some(dir),
+                entry: None,
+                ext: None,
+            });
+        }
+        let entry = MftEntry {
+            record_no,
+            seq: hdr.seq,
+            is_dir: true,
+            name: fname.name.clone(),
+            namespace: fname.namespace,
+            parent_record: fname.parent_record,
+            parent_seq: fname.parent_seq,
+            full_path: String::new(),
+            size: 0,
+            allocated: 0,
+            created: fname.created,
+            modified: fname.modified,
+            accessed: fname.accessed,
+            file_flags: fname.flags,
+            resident: false,
+            resident_data: Vec::new(),
+            runs: Vec::new(),
+            start_vcn: 0,
+            data_compressed: false,
+            data_encrypted: false,
+            clusters_free: None,
+        };
+        return Some(ParsedRecord {
+            dir: Some(dir),
+            entry: Some(entry),
+            ext: None,
+        });
+    }
+
+    if hdr.in_use {
+        return None;
+    }
+
+    let start_vcn = data_attr.map(|a| a.start_vcn).unwrap_or(0);
+    let (resident, resident_data, runs, size, allocated, compressed, encrypted) = match data_attr {
+        Some(a) if a.resident => (
+            true,
+            a.value.to_vec(),
+            Vec::new(),
+            a.value.len() as u64,
+            a.value.len() as u64,
+            a.flags & 0x0001 != 0,
+            a.flags & 0x4000 != 0,
+        ),
+        Some(a) => (
+            false,
+            Vec::new(),
+            parse_runlist(a.runlist),
+            a.real_size,
+            a.allocated_size,
+            a.flags & 0x0001 != 0,
+            a.flags & 0x4000 != 0,
+        ),
+        None => (false, Vec::new(), Vec::new(), 0, 0, false, false),
+    };
+
+    let entry = MftEntry {
+        record_no,
+        seq: hdr.seq,
+        is_dir: false,
+        name: fname.name.clone(),
+        namespace: fname.namespace,
+        parent_record: fname.parent_record,
+        parent_seq: fname.parent_seq,
+        full_path: String::new(),
+        size,
+        allocated,
+        created: fname.created,
+        modified: fname.modified,
+        accessed: fname.accessed,
+        file_flags: fname.flags,
+        resident,
+        resident_data,
+        runs,
+        start_vcn,
+        data_compressed: compressed,
+        data_encrypted: encrypted,
+        clusters_free: None,
+    };
+    Some(ParsedRecord {
+        dir: None,
+        entry: Some(entry),
+        ext: None,
+    })
+}
+
+fn resolve_path(
+    record_no: u64,
+    name: &str,
+    parent: u64,
+    dirs: &HashMap<u64, DirNode>,
+    prefix: &str,
+) -> String {
+    let mut parts: Vec<String> = vec![name.to_string()];
+    let mut cur = parent;
+    let mut guard = 0u32;
+    while cur != 5 && cur != record_no && guard < 64 {
+        match dirs.get(&cur) {
+            Some(d) => {
+                parts.push(d.name.clone());
+                if d.parent == cur {
+                    break;
+                }
+                cur = d.parent;
+            }
+            None => {
+                parts.push("<親不明>".to_string());
+                break;
+            }
+        }
+        guard += 1;
+    }
+    parts.reverse();
+    format!("{}{}", prefix, parts.join("\\"))
+}
+
+/// Scan the $MFT of a volume and return all deleted entries (files and directories).
+pub fn scan_volume(
+    path: &str,
+    opts: &ScanOptions,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(ScanProgress),
+) -> Result<ScanResult, String> {
+    let (vol, boot) = open_and_boot(path)?;
+    progress(ScanProgress {
+        stage: "StageMftAnalyze",
+        done: 0,
+        total: 0,
+        found: 0,
+    });
+    let mft_runs = read_mft_runlist(&vol, &boot)?;
+    let rec_size = boot.mft_record_size as u64;
+    let total_mft_bytes: u64 = mft_runs
+        .iter()
+        .map(|r| r.clusters.saturating_mul(boot.cluster_size))
+        .sum();
+    let total_records = total_mft_bytes / rec_size;
+
+    let unit = boot.cluster_size.max(rec_size);
+    let chunk_target = 8u64 * 1024 * 1024;
+    let chunk_bytes = (chunk_target / unit).max(1) * unit;
+
+    let mut entries: Vec<MftEntry> = Vec::new();
+    let mut dirs: HashMap<u64, DirNode> = HashMap::new();
+    let mut ext_data: HashMap<u64, Vec<DataSegment>> = HashMap::new();
+    let mut next_record_no: u64 = 0;
+    let mut scanned: u64 = 0;
+    let mut carry: Vec<u8> = Vec::new();
+
+    for run in &mft_runs {
+        let run_bytes = run.clusters.saturating_mul(boot.cluster_size);
+        let mut done: u64 = 0;
+        while done < run_bytes {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(CANCELLED.to_string());
+            }
+            let n = chunk_bytes.min(run_bytes - done);
+            let mut buf = vec![0u8; n as usize];
+            if let Some(lcn) = run.lcn {
+                let off = lcn
+                    .checked_mul(boot.cluster_size)
+                    .and_then(|v| v.checked_add(done))
+                    .ok_or_else(|| "$MFT の読み取り位置が範囲外です".to_string())?;
+                vol.read_exact_at(off, &mut buf)
+                    .map_err(|e| format!("$MFT 読み取りエラー: {}", e))?;
+            }
+            done += n;
+
+            let leftover: Vec<u8>;
+            {
+                let data: &[u8] = if carry.is_empty() {
+                    &buf
+                } else {
+                    carry.extend_from_slice(&buf);
+                    &carry
+                };
+                let mut pos = 0usize;
+                while pos + rec_size as usize <= data.len() {
+                    let rec = &data[pos..pos + rec_size as usize];
+                    if &rec[0..4] == b"FILE" {
+                        if let Some(parsed) =
+                            process_record(rec, next_record_no, boot.bytes_per_sector as usize)
+                        {
+                            if let Some(d) = parsed.dir {
+                                dirs.insert(next_record_no, d);
+                            }
+                            if let Some(e) = parsed.entry {
+                                entries.push(e);
+                            }
+                            if let Some((base, seg)) = parsed.ext {
+                                ext_data.entry(base).or_default().push(seg);
+                            }
+                        }
+                    }
+                    next_record_no += 1;
+                    scanned += 1;
+                    pos += rec_size as usize;
+                }
+                leftover = data[pos..].to_vec();
+            }
+            carry = leftover;
+            progress(ScanProgress {
+                stage: "StageMftWalk",
+                done: scanned,
+                total: total_records,
+                found: entries.len(),
+            });
+        }
+    }
+
+    // Complete runlists from extension records ($ATTRIBUTE_LIST) when present.
+    for e in entries.iter_mut() {
+        if e.is_dir || e.resident {
+            continue;
+        }
+        if let Some(exts) = ext_data.get(&e.record_no) {
+            let mut segs: Vec<DataSegment> = Vec::new();
+            segs.push(DataSegment {
+                start_vcn: e.start_vcn,
+                runs: e.runs.clone(),
+                real_size: e.size,
+                allocated_size: e.allocated,
+            });
+            segs.extend(exts.iter().cloned());
+            segs.sort_by_key(|s| s.start_vcn);
+            let mut runs: Vec<DataRun> = Vec::new();
+            let mut covered = 0u64;
+            let mut real = e.size;
+            let mut alloc = e.allocated;
+            for s in &segs {
+                if s.start_vcn != covered {
+                    if s.start_vcn < covered {
+                        continue;
+                    }
+                    break;
+                }
+                for r in &s.runs {
+                    covered += r.clusters;
+                    runs.push(r.clone());
+                }
+                if s.real_size > real {
+                    real = s.real_size;
+                }
+                if s.allocated_size > alloc {
+                    alloc = s.allocated_size;
+                }
+            }
+            e.runs = runs;
+            e.size = real;
+            e.allocated = alloc;
+        }
+    }
+
+    let prefix = drive_prefix(&vol.path);
+    for e in entries.iter_mut() {
+        e.full_path = resolve_path(e.record_no, &e.name, e.parent_record, &dirs, &prefix);
+    }
+
+    if opts.check_bitmap {
+        progress(ScanProgress {
+            stage: "StageBitmap",
+            done: 0,
+            total: 0,
+            found: entries.len(),
+        });
+        if let Ok(bitmap) = read_bitmap(&vol, &boot, &mft_runs) {
+            for e in entries.iter_mut() {
+                if e.is_dir || e.resident || e.runs.is_empty() {
+                    continue;
+                }
+                let mut any = false;
+                let mut all_free = true;
+                'runs: for r in &e.runs {
+                    if let Some(lcn) = r.lcn {
+                        for c in lcn..lcn.saturating_add(r.clusters) {
+                            any = true;
+                            if ntfs::bitmap_bit(&bitmap, c) {
+                                all_free = false;
+                                break 'runs;
+                            }
+                        }
+                    }
+                }
+                if any {
+                    e.clusters_free = Some(all_free);
+                }
+            }
+        }
+    }
+
+    Ok(ScanResult {
+        boot,
+        entries,
+        total_records,
+        scanned_records: scanned,
+        volume_path: vol.path.clone(),
+    })
+}
