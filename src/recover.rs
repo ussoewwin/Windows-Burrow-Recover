@@ -259,6 +259,59 @@ pub fn resolve_dest(
     }
 }
 
+/// Protects an existing destination file while it is being overwritten.
+///
+/// When the duplicate-name policy allows overwriting an existing file
+/// (`Overwrite` family), the original content is moved aside before the new
+/// file is written. If the recovery then fails, is cancelled, or the file is
+/// skipped because of unreadable chunks (`skip_bad`), the original file is
+/// restored instead of leaving a truncated or deleted file behind.
+pub(crate) struct OverwriteGuard {
+    dest: PathBuf,
+    backup: Option<PathBuf>,
+}
+
+impl OverwriteGuard {
+    /// Move `dest` aside (atomic rename) when it exists. Cheap no-op for
+    /// fresh destinations (Rename / Skip policies never hit an existing file).
+    pub fn begin(dest: &Path) -> OverwriteGuard {
+        let backup = if dest.exists() {
+            let name = dest
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "file".to_string());
+            let dir = dest.parent().unwrap_or_else(|| Path::new("."));
+            let b = unique_path(dir, &format!("{}.br_orig", name));
+            match std::fs::rename(dest, &b) {
+                Ok(()) => Some(b),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        OverwriteGuard {
+            dest: dest.to_path_buf(),
+            backup,
+        }
+    }
+
+    /// Recovery succeeded and was kept: the backup copy is removed.
+    pub fn keep(self) {
+        if let Some(b) = self.backup {
+            let _ = std::fs::remove_file(&b);
+        }
+    }
+
+    /// Recovery failed, was cancelled or skipped: the original file is
+    /// restored and the partial new file is removed.
+    pub fn abort(self) {
+        let _ = std::fs::remove_file(&self.dest);
+        if let Some(b) = self.backup {
+            let _ = std::fs::rename(&b, &self.dest);
+        }
+    }
+}
+
 /// Destination directory for an entry. When `preserve_tree` is set the
 /// reconstructed full path is mirrored below `out_dir` (drive prefix removed,
 /// each component sanitized). Falls back to `out_dir` for root-level files or
@@ -466,6 +519,7 @@ pub fn recover_entries(
         }
 
         if let Some(bs) = e.byte_start {
+            let guard = OverwriteGuard::begin(&dest);
             let res = recover_byte_range(
                 &vol,
                 &dest,
@@ -479,17 +533,18 @@ pub fn recover_entries(
             match res {
                 Ok(rf) => {
                     if rf.bad_chunks > 0 && opts.skip_bad {
-                        let _ = std::fs::remove_file(&dest);
                         report.skipped_bad += 1;
+                        guard.abort();
                     } else {
                         report.files.push(rf);
+                        guard.keep();
                     }
                 }
                 Err(err) => {
+                    guard.abort();
                     if err == CANCELLED {
                         return Err(err);
                     }
-                    let _ = std::fs::remove_file(&dest);
                     report.errors.push((e.name.clone(), err));
                 }
             }
@@ -505,6 +560,7 @@ pub fn recover_entries(
             continue;
         }
 
+        let guard = OverwriteGuard::begin(&dest);
         let res: Result<RecoveredFile, String> = (|| {
             let mut f = File::create(&dest)
                 .map_err(|err| format!("{}: {}", dest.display(), err))?;
@@ -601,17 +657,18 @@ pub fn recover_entries(
         match res {
             Ok(rf) => {
                 if rf.bad_chunks > 0 && opts.skip_bad {
-                    let _ = std::fs::remove_file(&dest);
                     report.skipped_bad += 1;
+                    guard.abort();
                 } else {
                     report.files.push(rf);
+                    guard.keep();
                 }
             }
             Err(err) => {
+                guard.abort();
                 if err == CANCELLED {
                     return Err(err);
                 }
-                let _ = std::fs::remove_file(&dest);
                 report.errors.push((e.name.clone(), err));
             }
         }
@@ -622,4 +679,61 @@ pub fn recover_entries(
         current: String::new(),
     });
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overwrite_guard_restores_original_on_abort() {
+        let dir = std::env::temp_dir().join(format!("wdr_guard_abort_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("doc.txt");
+        std::fs::write(&dest, b"original content").unwrap();
+
+        let guard = OverwriteGuard::begin(&dest);
+        assert!(!dest.exists(), "original moved aside");
+        std::fs::write(&dest, b"partial").unwrap();
+        guard.abort();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"original content");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overwrite_guard_removes_backup_on_keep() {
+        let dir = std::env::temp_dir().join(format!("wdr_guard_keep_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("doc.txt");
+        std::fs::write(&dest, b"old").unwrap();
+
+        let guard = OverwriteGuard::begin(&dest);
+        std::fs::write(&dest, b"recovered").unwrap();
+        guard.keep();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"recovered");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(leftovers.len(), 1, "no backup file may remain");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overwrite_guard_noop_for_fresh_dest() {
+        let dir = std::env::temp_dir().join(format!("wdr_guard_fresh_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("new.bin");
+        let guard = OverwriteGuard::begin(&dest);
+        std::fs::write(&dest, b"data").unwrap();
+        guard.keep();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"data");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

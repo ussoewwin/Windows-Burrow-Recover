@@ -172,9 +172,11 @@ fn check_candidates(buf: &[u8], abs_start: u64, hits: &mut Vec<PartitionHit>, to
             }
         }
     }
-    // HFS (classic): "BD" at offset 1024.
+    // HFS (classic): "BD" at offset 1024. The MDB fields at +18/+21 mean the
+    // check needs 22 bytes beyond the signature, not just 2 (otherwise the
+    // last bytes of a chunk would panic on indexing).
     for p in memchr_iter(b'B', buf) {
-        if p >= 1024 && p + 2 <= n && &buf[p..p + 2] == b"BD" {
+        if p >= 1024 && p + 22 <= n && &buf[p..p + 2] == b"BD" {
             let rel = p - 1024;
             let bs = u16::from_be_bytes([buf[rel + 1024 + 20], buf[rel + 1024 + 21]]) as u64;
             let tb = u16::from_be_bytes([buf[rel + 1024 + 18], buf[rel + 1024 + 19]]) as u64;
@@ -261,7 +263,11 @@ pub fn scan_partitions(
 
     // ---- 2) GPT header at LBA 1
     let mut hdr = vec![0u8; 512];
-    if vol.read_at(512, &mut hdr).map(|n| n == 92).unwrap_or(false) && &hdr[0..8] == b"EFI PART" {
+    if vol
+        .read_at(512, &mut hdr)
+        .map(|n| n >= 92 && &hdr[0..8] == b"EFI PART")
+        .unwrap_or(false)
+    {
         let part_lba = le64(&hdr, 72);
         let num = le32(&hdr, 80) as u64;
         let esz = le32(&hdr, 84) as usize;
@@ -325,4 +331,60 @@ pub fn scan_partitions(
         total,
         elapsed_s: t0.elapsed().as_secs_f64(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_finds_gpt_partitions() {
+        let dir = std::env::temp_dir().join(format!("wdr_gpt_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img_path = dir.join("gpt.img");
+        let mut img = vec![0u8; 2048 * 512];
+        img[510] = 0x55;
+        img[511] = 0xAA; // protective MBR signature
+        let hdr = &mut img[512..512 + 92];
+        hdr[0..8].copy_from_slice(b"EFI PART");
+        hdr[72..80].copy_from_slice(&2u64.to_le_bytes()); // partition entry LBA
+        hdr[80..84].copy_from_slice(&1u32.to_le_bytes()); // entry count
+        hdr[84..88].copy_from_slice(&128u32.to_le_bytes()); // entry size
+        let e = &mut img[2 * 512..2 * 512 + 128];
+        e[0] = 0x11;
+        e[15] = 0x22; // non-zero type GUID
+        e[32..40].copy_from_slice(&34u64.to_le_bytes()); // first LBA
+        e[40..48].copy_from_slice(&100u64.to_le_bytes()); // last LBA
+        let mut name: Vec<u8> = Vec::new();
+        for c in "Test".encode_utf16() {
+            name.extend_from_slice(&c.to_le_bytes());
+        }
+        e[56..56 + name.len()].copy_from_slice(&name);
+        std::fs::write(&img_path, &img).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let scan = scan_partitions(img_path.to_str().unwrap(), &cancel, &|_| {}).unwrap();
+        let gpt = scan
+            .hits
+            .iter()
+            .find(|h| h.source == "GPT")
+            .expect("GPT entry must be detected");
+        assert_eq!(gpt.offset, 34 * 512);
+        assert_eq!(gpt.size, (100 - 34 + 1) * 512);
+        assert!(gpt.note.contains("Test"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hfs_signature_at_chunk_end_does_not_panic() {
+        // "BD" in the last two bytes of a buffer: the HFS classic check reads
+        // MDB fields at signature+18..+22, which must be bounds-checked.
+        let mut buf = vec![0u8; 4096];
+        let p = buf.len() - 2;
+        buf[p] = b'B';
+        buf[p + 1] = b'D';
+        check_candidates(&buf, 0, &mut Vec::new(), buf.len() as u64);
+    }
 }

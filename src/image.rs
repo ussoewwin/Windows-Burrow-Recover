@@ -39,6 +39,10 @@ pub fn create_image(
     let (vol, fs) = crate::fsdetect::open_any(volume_path)?;
     let vol_size = if fs.volume_size > 0 {
         fs.volume_size
+    } else if vol.limit > 0 {
+        // Range target (`path@offset+size`) with an unrecognized filesystem:
+        // the explicit range length is the object size, never the whole disk.
+        vol.limit
     } else {
         vol.total_length().unwrap_or(0)
     };

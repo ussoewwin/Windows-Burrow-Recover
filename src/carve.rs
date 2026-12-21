@@ -1046,7 +1046,6 @@ fn push_hit(
 }
 
 /// Core carving over explicit runs expressed in units of `unit` bytes.
-/// Core carving over explicit runs expressed in units of `unit` bytes.
 /// Work is split into 8 MiB chunks scanned in parallel (each chunk reads 64
 /// extra lookahead bytes so signatures crossing a chunk boundary are found).
 pub fn carve_runs(
@@ -1243,9 +1242,11 @@ pub fn carve_runs(
                                     };
                                     if let Some((kid, ext, start, size)) = valid {
                                         found_count.fetch_add(1, Ordering::Relaxed);
+                                        // Global cap: hits validated beyond
+                                        // MAX_CARVE_HITS are counted but not
+                                        // pushed (truncated is reported).
                                         let slot = recorded_count.fetch_add(1, Ordering::Relaxed);
                                         if slot < MAX_CARVE_HITS {
-                                            let before = local_hits.len();
                                             push_hit(
                                                 &mut local_hits,
                                                 &mut seen,
@@ -1255,10 +1256,6 @@ pub fn carve_runs(
                                                 start,
                                                 size,
                                             );
-                                            if local_hits.len() > before {
-                                                recorded_count
-                                                    .fetch_add(1, Ordering::Relaxed);
-                                            }
                                         }
                                     }
                                 }
@@ -1380,46 +1377,81 @@ pub fn recover_hits(
                 continue;
             }
         };
-        let res: Result<u64, String> = (|| {
-            let mut f =
-                File::create(&dest).map_err(|e| format!("{}: {}", dest.display(), e))?;
+        let guard = crate::recover::OverwriteGuard::begin(&dest);
+        // Same bad-sector handling as MFT recovery: three retries, then the
+        // alternate raw paths, then the configured fill byte — so one
+        // unreadable chunk no longer discards the whole carved file.
+        let res: Result<RecoveredFile, String> = (|| {
+            let mut f = File::create(&dest).map_err(|e| format!("{}: {}", dest.display(), e))?;
             let mut remaining = h.size;
             let mut off = h.start;
+            let mut bad_chunks = 0u64;
+            let mut alt_reads = 0u64;
+            let mut alt_path: Option<String> = None;
             while remaining > 0 {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(CANCELLED.to_string());
                 }
                 let n = chunk.min(remaining) as usize;
                 let mut buf = vec![0u8; n];
-                vol.read_exact_at(off, &mut buf)?;
-                let _ = vol.try_alternates(off, &mut buf, 4096);
+                let mut ok = false;
+                for _ in 0..3 {
+                    if vol.read_exact_at(off, &mut buf).is_ok() {
+                        ok = true;
+                        break;
+                    }
+                }
+                if ok {
+                    if let Some(name) = vol.try_alternates(off, &mut buf, 4096) {
+                        alt_reads += 1;
+                        alt_path = Some(name);
+                    }
+                } else {
+                    for b in buf.iter_mut() {
+                        *b = opts.bad_fill;
+                    }
+                    if let Some(name) = vol.try_alternates(off, &mut buf, 4096) {
+                        alt_reads += 1;
+                        alt_path = Some(name);
+                    } else {
+                        bad_chunks += 1;
+                    }
+                }
                 f.write_all(&buf)
                     .map_err(|e| format!("書き込みエラー: {}", e))?;
                 off += n as u64;
                 remaining -= n as u64;
             }
             f.flush().map_err(|e| format!("書き込みエラー: {}", e))?;
-            Ok(h.size)
-        })();
-        match res {
-            Ok(size) => report.files.push(RecoveredFile {
+            Ok(RecoveredFile {
                 name: h.name.clone(),
                 path: dest.to_string_lossy().to_string(),
-                size,
+                size: h.size,
                 resident: false,
                 clusters_total: 0,
                 clusters_data: 0,
                 clusters_ff: 0,
                 clusters_zero: 0,
-                bad_chunks: 0,
-                alt_reads: 0,
-                alt_path: None,
-            }),
+                bad_chunks,
+                alt_reads,
+                alt_path,
+            })
+        })();
+        match res {
+            Ok(rf) => {
+                if rf.bad_chunks > 0 && opts.skip_bad {
+                    report.skipped_bad += 1;
+                    guard.abort();
+                } else {
+                    report.files.push(rf);
+                    guard.keep();
+                }
+            }
             Err(err) => {
+                guard.abort();
                 if err == CANCELLED {
                     return Err(err);
                 }
-                let _ = std::fs::remove_file(&dest);
                 report.errors.push((h.name.clone(), err));
             }
         }
