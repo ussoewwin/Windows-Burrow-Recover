@@ -18,6 +18,7 @@ rfd = { version = "0.17.2", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 memchr = "2"
 windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "gif"] }
 
 [profile.release]
 opt-level = 3
