@@ -105,6 +105,7 @@ fn run_probe(args: &[String]) -> i32 {
                     std::slice::from_ref(e),
                     &out,
                     true,
+                    &recover::RecoverOptions::default(),
                     &c2,
                     &|_| {},
                 ) {

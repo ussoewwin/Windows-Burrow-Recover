@@ -17,7 +17,11 @@ use egui::{
 use crate::carve::{self, CarveHit};
 use crate::i18n::{lang_index, t, tf, Arg, LANG_LABELS, LANG_NAMES};
 use crate::ntfs::BootInfo;
-use crate::recover::{self, RecoverProgress, RecoverReport};
+use crate::filetypes;
+use crate::image;
+use crate::partition;
+use crate::preview;
+use crate::recover::{self, NameConflict, RecoverOptions, RecoverProgress, RecoverReport};
 use crate::salvage::{self, SalvageOptions, SalvageProgress};
 use crate::scan::{self, MftEntry, ScanOptions, ScanProgress, ScanResult};
 use crate::settings;
@@ -68,6 +72,7 @@ enum Tab {
     Mft,
     Carve,
     Settings,
+    Disk,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -89,6 +94,29 @@ enum Msg {
     CarveRecoverDone(Result<RecoverReport, String>),
     SalvageProg(SalvageProgress),
     SalvageDone(Result<salvage::SalvageResult, String>),
+    ImageProg(image::ImageProgress),
+    ImageDone(Result<(String, image::ImageReport), String>),
+    PartProg(partition::PartitionProgress),
+    PartDone(Result<partition::PartitionScan, String>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreviewMode {
+    Hex,
+    Text,
+}
+
+struct PreviewState {
+    title: String,
+    data: Vec<u8>,
+    total_size: u64,
+    truncated: bool,
+    clusters: (u64, u64, u64),
+    cluster_size: u64,
+    image: Option<egui::TextureHandle>,
+    image_err: Option<String>,
+    image_dims: (usize, usize),
+    open: bool,
 }
 
 pub struct App {
@@ -149,6 +177,29 @@ pub struct App {
     salvage_saved: usize,
     salvage_saved_bytes: u64,
     salvage_hits: usize,
+
+    // ---- recovery policy (Settings)
+    rc_conflict: NameConflict,
+    rc_skip_bad: bool,
+    rc_bad_fill: u8,
+
+    // ---- preview / hex viewer
+    preview: Option<PreviewState>,
+    preview_mode: PreviewMode,
+
+    // ---- custom file types
+    custom_types_count: usize,
+
+    // ---- disk tools (image creation / partition scan)
+    imaging: bool,
+    image_cancel: Arc<AtomicBool>,
+    image_out: String,
+    part_scanning: bool,
+    part_cancel: Arc<AtomicBool>,
+    part_hits: Vec<partition::PartitionHit>,
+    part_total: u64,
+    part_scanned: u64,
+    part_selected: Option<usize>,
 
     log_lines: Vec<String>,
 }
@@ -259,6 +310,17 @@ fn default_out_dir() -> String {
     std::env::current_dir()
         .map(|d| d.join("recovered").to_string_lossy().to_string())
         .unwrap_or_else(|_| "recovered".to_string())
+}
+
+fn conflict_key(c: NameConflict) -> &'static str {
+    match c {
+        NameConflict::Rename => "ConflictRename",
+        NameConflict::Skip => "ConflictSkip",
+        NameConflict::Overwrite => "ConflictOverwrite",
+        NameConflict::OverwriteOlder => "ConflictOlder",
+        NameConflict::OverwriteSmaller => "ConflictSmaller",
+        NameConflict::OverwriteBigger => "ConflictBigger",
+    }
 }
 
 fn fmt_size(n: u64) -> String {
@@ -476,6 +538,22 @@ impl App {
             .get("SalvageUtf16")
             .map(|s| !s.eq_ignore_ascii_case("false"))
             .unwrap_or(true);
+        let rc_conflict = NameConflict::from_key(
+            cfg.get("NameConflict").map(|s| s.as_str()).unwrap_or("rename"),
+        );
+        let rc_skip_bad = cfg
+            .get("SkipBadFiles")
+            .map(|s| s.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let rc_bad_fill = match cfg.get("BadFill").map(|s| s.to_ascii_uppercase()).as_deref() {
+            Some("FF") => 0xFFu8,
+            _ => 0x00u8,
+        };
+        let image_out = cfg.get("ImageOut").cloned().unwrap_or_else(|| {
+            let mut p = PathBuf::from(&out_dir);
+            p.push("volume.img");
+            p.to_string_lossy().to_string()
+        });
 
         let (tx, rx) = channel();
         let mut app = App {
@@ -525,6 +603,21 @@ impl App {
             salvage_saved: 0,
             salvage_saved_bytes: 0,
             salvage_hits: 0,
+            rc_conflict,
+            rc_skip_bad,
+            rc_bad_fill,
+            preview: None,
+            preview_mode: PreviewMode::Hex,
+            custom_types_count: 0,
+            imaging: false,
+            image_cancel: Arc::new(AtomicBool::new(false)),
+            image_out,
+            part_scanning: false,
+            part_cancel: Arc::new(AtomicBool::new(false)),
+            part_hits: Vec::new(),
+            part_total: 0,
+            part_scanned: 0,
+            part_selected: None,
             log_lines: Vec::new(),
         };
         app.status_text = t(app.lang, "FooterReady").to_string();
@@ -541,6 +634,14 @@ impl App {
         if !is_admin {
             app.log(t(app.lang, "LogStartupNoAdmin"));
         }
+        let (ct_n, ct_errs) = filetypes::load_custom_types();
+        app.custom_types_count = ct_n;
+        if ct_n > 0 {
+            app.log(tf(app.lang, "LogCustomTypes", &[Arg::from(ct_n)]));
+        }
+        for e in ct_errs.iter().take(5) {
+            app.log(tf(app.lang, "LogCustomTypeErr", &[Arg::from(e.as_str())]));
+        }
         app
     }
 
@@ -556,6 +657,10 @@ impl App {
             format!("SalvageBeforeKB={}", self.salvage_before_kb),
             format!("SalvageAfterKB={}", self.salvage_after_kb),
             format!("SalvageUtf16={}", self.salvage_utf16),
+            format!("NameConflict={}", self.rc_conflict.key()),
+            format!("SkipBadFiles={}", self.rc_skip_bad),
+            format!("BadFill={}", if self.rc_bad_fill == 0xFF { "FF" } else { "00" }),
+            format!("ImageOut={}", self.image_out),
         ];
         settings::save(&lines);
     }
@@ -574,7 +679,12 @@ impl App {
     }
 
     fn busy(&self) -> bool {
-        self.scanning || self.carving || self.recovering || self.salvaging
+        self.scanning
+            || self.carving
+            || self.recovering
+            || self.salvaging
+            || self.imaging
+            || self.part_scanning
     }
 
     fn source_items(&self) -> Vec<(String, String)> {
@@ -732,6 +842,11 @@ impl App {
         let cancel = self.recover_cancel.clone();
         let tx = self.tx.clone();
         let preserve_tree = self.preserve_tree;
+        let opts = RecoverOptions {
+            conflict: self.rc_conflict,
+            skip_bad: self.rc_skip_bad,
+            bad_fill: self.rc_bad_fill,
+        };
         let msg = tf(
             self.lang,
             "LogRecoverStart",
@@ -743,7 +858,7 @@ impl App {
             let progress = move |p: RecoverProgress| {
                 let _ = tx2.send(Msg::RecoverProg(p));
             };
-            let res = recover::recover_entries(&path, &list, &out, preserve_tree, &cancel, &progress);
+            let res = recover::recover_entries(&path, &list, &out, preserve_tree, &opts, &cancel, &progress);
             let _ = tx.send(Msg::RecoverDone(res));
         });
     }
@@ -819,6 +934,11 @@ impl App {
         let path = self.volume_path.clone();
         let cancel = self.recover_cancel.clone();
         let tx = self.tx.clone();
+        let opts = RecoverOptions {
+            conflict: self.rc_conflict,
+            skip_bad: self.rc_skip_bad,
+            bad_fill: self.rc_bad_fill,
+        };
         let msg = tf(
             self.lang,
             "LogCarveRecoverStart",
@@ -830,7 +950,7 @@ impl App {
             let progress = move |p: RecoverProgress| {
                 let _ = tx2.send(Msg::RecoverProg(p));
             };
-            let res = carve::recover_hits(&path, &hits, &out, &cancel, &progress);
+            let res = carve::recover_hits(&path, &hits, &out, &opts, &cancel, &progress);
             let _ = tx.send(Msg::CarveRecoverDone(res));
         });
     }
@@ -971,6 +1091,12 @@ impl App {
                 Arg::from(rep.errors.len()),
             ],
         ));
+        if rep.skipped > 0 {
+            self.log(tf(lang, "LogRecoverSkipped", &[Arg::from(rep.skipped)]));
+        }
+        if rep.skipped_bad > 0 {
+            self.log(tf(lang, "LogRecoverSkippedBad", &[Arg::from(rep.skipped_bad)]));
+        }
         let erased = rep
             .files
             .iter()
@@ -980,6 +1106,259 @@ impl App {
             self.log(tf(lang, "LogErasedNote", &[Arg::from(erased)]));
         }
         self.status_text = t(lang, "FooterReady").to_string();
+    }
+
+    fn start_image(&mut self) {
+        if self.busy() {
+            return;
+        }
+        let out = self.image_out.trim().to_string();
+        if out.is_empty() {
+            self.log(t(self.lang, "LogImageNoPath").to_string());
+            return;
+        }
+        let path = self.volume_path.clone();
+        self.imaging = true;
+        self.image_cancel = Arc::new(AtomicBool::new(false));
+        self.prog_frac = 0.0;
+        self.prog_text = t(self.lang, "ProgImageStart").to_string();
+        self.status_text = self.prog_text.clone();
+        self.save_settings();
+        let cancel = self.image_cancel.clone();
+        let tx = self.tx.clone();
+        self.log(tf(
+            self.lang,
+            "LogImageStart",
+            &[Arg::from(path.as_str()), Arg::from(out.as_str())],
+        ));
+        let out_path = PathBuf::from(&out);
+        thread::spawn(move || {
+            let tx2 = tx.clone();
+            let progress = move |p: image::ImageProgress| {
+                let _ = tx2.send(Msg::ImageProg(p));
+            };
+            let res = image::create_image(&path, &out_path, None, &cancel, &progress)
+                .map(|r| (out_path.to_string_lossy().to_string(), r));
+            let _ = tx.send(Msg::ImageDone(res));
+        });
+    }
+
+    fn start_partition_scan(&mut self) {
+        if self.busy() {
+            return;
+        }
+        if self.volume_path.trim().is_empty() {
+            self.log(t(self.lang, "LogNoOutDir").to_string());
+            return;
+        }
+        let path = self.volume_path.clone();
+        self.part_scanning = true;
+        self.part_cancel = Arc::new(AtomicBool::new(false));
+        self.part_hits.clear();
+        self.part_selected = None;
+        self.part_scanned = 0;
+        self.prog_frac = 0.0;
+        self.prog_text = t(self.lang, "ProgPartStart").to_string();
+        self.status_text = self.prog_text.clone();
+        self.log(tf(self.lang, "LogPartStart", &[Arg::from(path.as_str())]));
+        let cancel = self.part_cancel.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let tx2 = tx.clone();
+            let progress = move |p: partition::PartitionProgress| {
+                let _ = tx2.send(Msg::PartProg(p));
+            };
+            let res = partition::scan_partitions(&path, &cancel, &progress);
+            let _ = tx.send(Msg::PartDone(res));
+        });
+    }
+
+    fn open_preview(&mut self, ctx: &egui::Context) {
+        let Some(idx) = self.detail else { return };
+        let Some(e) = self.entries.get(idx).cloned() else { return };
+        if e.is_dir {
+            return;
+        }
+        match preview::read_preview(&self.volume_path, &e, preview::PREVIEW_MAX) {
+            Ok(pv) => {
+                let mut image = None;
+                let mut image_err = None;
+                let mut dims = (0usize, 0usize);
+                let lower = e.name.to_ascii_lowercase();
+                let is_img = lower.ends_with(".png")
+                    || lower.ends_with(".jpg")
+                    || lower.ends_with(".jpeg")
+                    || lower.ends_with(".bmp")
+                    || lower.ends_with(".gif");
+                if is_img {
+                    match preview::decode_image(&pv.bytes) {
+                        Ok((w, h, rgba)) => {
+                            dims = (w, h);
+                            let ci = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                            image = Some(ctx.load_texture(
+                                "burrow_preview_image",
+                                ci,
+                                egui::TextureOptions::LINEAR,
+                            ));
+                        }
+                        Err(err) => image_err = Some(err),
+                    }
+                }
+                self.preview = Some(PreviewState {
+                    title: if e.full_path.is_empty() {
+                        e.name.clone()
+                    } else {
+                        e.full_path.clone()
+                    },
+                    data: pv.bytes,
+                    total_size: pv.total_size,
+                    truncated: pv.truncated,
+                    clusters: pv.clusters,
+                    cluster_size: pv.cluster_size,
+                    image,
+                    image_err,
+                    image_dims: dims,
+                    open: true,
+                });
+            }
+            Err(err) => self.log(tf(self.lang, "LogPreviewFailed", &[Arg::from(err.as_str())])),
+        }
+    }
+
+    /// Save a recovery list (record_no, size, path) for the checked entries,
+    /// or for all currently visible entries when nothing is checked.
+    fn save_recovery_list(&mut self) {
+        if self.entries.is_empty() {
+            self.log(t(self.lang, "LogListEmpty").to_string());
+            return;
+        }
+        let use_checked = self.checked.iter().any(|b| *b);
+        let mut lines: Vec<String> = Vec::new();
+        let mut n = 0usize;
+        let push = |e: &MftEntry, lines: &mut Vec<String>, n: &mut usize| {
+            let p = if e.full_path.is_empty() {
+                e.name.clone()
+            } else {
+                e.full_path.clone()
+            };
+            lines.push(format!("{}\t{}\t{}", e.record_no, e.size, p));
+            *n += 1;
+        };
+        if use_checked {
+            for (i, e) in self.entries.iter().enumerate() {
+                if self.checked.get(i).copied().unwrap_or(false) {
+                    push(e, &mut lines, &mut n);
+                }
+            }
+        } else {
+            for &i in &self.visible {
+                if let Some(e) = self.entries.get(i) {
+                    push(e, &mut lines, &mut n);
+                }
+            }
+        }
+        if n == 0 {
+            self.log(t(self.lang, "LogListEmpty").to_string());
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Text", &["txt"])
+            .set_file_name("recovery_list.txt")
+            .save_file()
+        else {
+            return;
+        };
+        let mut text = String::from("# BurrowRecover recovery list (record_no\tsize\tpath)\n");
+        for l in &lines {
+            text.push_str(l);
+            text.push_str("\r\n");
+        }
+        match std::fs::write(&path, text) {
+            Ok(()) => self.log(tf(self.lang, "LogListSaved", &[Arg::from(n)])),
+            Err(e) => self.log(tf(
+                self.lang,
+                "LogListReadErr",
+                &[Arg::from(format!("{}: {}", path.display(), e))],
+            )),
+        }
+    }
+
+    /// Load a recovery list and mark the matching entries.
+    fn load_recovery_list(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Text", &["txt"])
+            .pick_file()
+        else {
+            return;
+        };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                self.log(tf(
+                    self.lang,
+                    "LogListReadErr",
+                    &[Arg::from(format!("{}: {}", path.display(), e))],
+                ));
+                return;
+            }
+        };
+        if self.checked.len() != self.entries.len() {
+            self.checked = vec![false; self.entries.len()];
+        }
+        let mut by_rec: std::collections::HashMap<u64, usize> =
+            std::collections::HashMap::with_capacity(self.entries.len());
+        for (i, e) in self.entries.iter().enumerate() {
+            by_rec.insert(e.record_no, i);
+        }
+        let mut by_path: Option<std::collections::HashMap<String, usize>> = None;
+        let mut marked = 0usize;
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<&str> = line.split('\t').collect();
+            let hit = if parts.len() >= 3 {
+                if let Ok(rec) = parts[0].trim().parse::<u64>() {
+                    by_rec.get(&rec).copied()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let hit = match hit {
+                Some(i) => Some(i),
+                None => {
+                    // Match by full path or name.
+                    if by_path.is_none() {
+                        let mut m = std::collections::HashMap::new();
+                        for (i, e) in self.entries.iter().enumerate() {
+                            if !e.full_path.is_empty() {
+                                m.entry(e.full_path.to_lowercase()).or_insert(i);
+                            }
+                            m.entry(e.name.to_lowercase()).or_insert(i);
+                        }
+                        by_path = Some(m);
+                    }
+                    let key = if parts.len() >= 3 {
+                        parts[2].trim().to_lowercase()
+                    } else {
+                        line.to_lowercase()
+                    };
+                    by_path.as_ref().and_then(|m| m.get(&key).copied())
+                }
+            };
+            if let Some(i) = hit {
+                if let Some(c) = self.checked.get_mut(i) {
+                    if !*c {
+                        *c = true;
+                        marked += 1;
+                    }
+                }
+            }
+        }
+        self.log(tf(self.lang, "LogListLoaded", &[Arg::from(marked)]));
     }
 
     fn handle_msg(&mut self, m: Msg) {
@@ -1252,6 +1631,90 @@ impl App {
                 }
                 self.status_text = t(lang, "FooterReady").to_string();
             }
+            Msg::ImageProg(p) => {
+                self.prog_frac = if p.total > 0 {
+                    (p.done as f32 / p.total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                self.prog_text = tf(
+                    lang,
+                    "ProgImage",
+                    &[Arg::from(fmt_size(p.done)), Arg::from(fmt_size(p.total))],
+                );
+                self.status_text = self.prog_text.clone();
+            }
+            Msg::ImageDone(res) => {
+                self.imaging = false;
+                self.prog_frac = 0.0;
+                match res {
+                    Ok((path, rep)) => {
+                        self.log(tf(
+                            lang,
+                            "LogImageDone",
+                            &[
+                                Arg::from(path.as_str()),
+                                Arg::from(rep.bytes),
+                                Arg::from(format!("{:.1}", rep.elapsed_s)),
+                            ],
+                        ));
+                        if rep.bad_chunks > 0 {
+                            self.log(tf(lang, "LogImageBad", &[Arg::from(rep.bad_chunks)]));
+                        }
+                    }
+                    Err(e) => {
+                        if e == scan::CANCELLED {
+                            self.log(t(lang, "LogImageCancel"));
+                        } else {
+                            self.log(tf(lang, "LogImageFailed", &[Arg::from(e.as_str())]));
+                        }
+                    }
+                }
+                self.status_text = t(lang, "FooterReady").to_string();
+            }
+            Msg::PartProg(p) => {
+                self.prog_frac = if p.total > 0 {
+                    (p.done as f32 / p.total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                self.part_scanned = p.done;
+                self.prog_text = tf(
+                    lang,
+                    "ProgPart",
+                    &[
+                        Arg::from(fmt_size(p.done)),
+                        Arg::from(fmt_size(p.total)),
+                        Arg::from(p.found),
+                    ],
+                );
+                self.status_text = self.prog_text.clone();
+            }
+            Msg::PartDone(res) => {
+                self.part_scanning = false;
+                self.prog_frac = 0.0;
+                match res {
+                    Ok(ps) => {
+                        self.part_total = ps.total;
+                        self.part_scanned = ps.total;
+                        self.log(tf(
+                            lang,
+                            "LogPartDone",
+                            &[Arg::from(ps.hits.len()), Arg::from(format!("{:.1}", ps.elapsed_s))],
+                        ));
+                        self.part_hits = ps.hits;
+                        self.part_selected = None;
+                    }
+                    Err(e) => {
+                        if e == scan::CANCELLED {
+                            self.log(t(lang, "LogPartCancel"));
+                        } else {
+                            self.log(tf(lang, "LogPartFailed", &[Arg::from(e.as_str())]));
+                        }
+                    }
+                }
+                self.status_text = t(lang, "FooterReady").to_string();
+            }
         }
     }
 
@@ -1395,9 +1858,10 @@ impl App {
         let labels = [
             t(self.lang, "NavMft"),
             t(self.lang, "NavCarve"),
+            t(self.lang, "NavDisk"),
             t(self.lang, "NavSettings"),
         ];
-        let tabs = [Tab::Mft, Tab::Carve, Tab::Settings];
+        let tabs = [Tab::Mft, Tab::Carve, Tab::Disk, Tab::Settings];
         let gap = 10.0;
         let available = (rect.width() - 44.0 - gap * (labels.len() as f32 - 1.0)).max(120.0);
         let w = (available / labels.len() as f32).min(260.0);
@@ -1534,7 +1998,7 @@ impl App {
             ui.add(
                 egui::TextEdit::singleline(&mut self.volume_path)
                     .desired_width(240.0)
-                    .hint_text("D: / \\\\.\\D:"),
+                    .hint_text("D: / \\\\.\\D: / image.img / D:@offset+size"),
             );
         });
         if !self.is_admin {
@@ -1597,6 +2061,15 @@ impl App {
                 for c in self.checked.iter_mut() {
                     *c = false;
                 }
+            }
+            if ui
+                .add_enabled(!self.entries.is_empty(), egui::Button::new(t(lang, "ListSave")))
+                .clicked()
+            {
+                self.save_recovery_list();
+            }
+            if ui.button(t(lang, "ListLoad")).clicked() {
+                self.load_recovery_list();
             }
             ui.separator();
             let selected = self.count_checked_entries();
@@ -1885,6 +2358,9 @@ impl App {
             if let Some(c) = self.checked.get_mut(idx) {
                 *c = chk;
             }
+        }
+        if !e.is_dir && ui.button(t(lang, "PreviewOpen")).clicked() {
+            self.open_preview(ui.ctx());
         }
         ui.add_space(4.0);
         egui::Grid::new("detail_grid")
@@ -2285,6 +2761,276 @@ impl App {
 
     // -------------------------------------------------------- settings tab
 
+    // ------------------------------------------------------------ disk tab
+
+    fn ui_disk_tab(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        let idle = !self.busy();
+
+        ui.group(|ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(t(lang, "DiskImageTitle")).strong().color(C_TEXT));
+            ui.label(RichText::new(t(lang, "DiskImageHint")).color(C_TEXT2).size(11.0));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(t(lang, "DiskImageOut")).color(C_TEXT2));
+                ui.add(egui::TextEdit::singleline(&mut self.image_out).desired_width(420.0));
+                if ui.button(t(lang, "Browse")).clicked() {
+                    if let Some(f) = rfd::FileDialog::new()
+                        .add_filter("Image", &["img", "dd", "bin"])
+                        .set_file_name("volume.img")
+                        .save_file()
+                    {
+                        self.image_out = f.to_string_lossy().to_string();
+                        self.save_settings();
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        idle,
+                        egui::Button::new(RichText::new(t(lang, "DiskImageStart")).color(C_WHITE))
+                            .fill(C_ACCENT.linear_multiply(0.75)),
+                    )
+                    .clicked()
+                {
+                    self.start_image();
+                }
+                if self.imaging && ui.button(t(lang, "Stop")).clicked() {
+                    self.image_cancel.store(true, Ordering::Relaxed);
+                }
+                if !self.image_out.trim().is_empty()
+                    && ui
+                        .add_enabled(idle, egui::Button::new(t(lang, "DiskImageUse")))
+                        .clicked()
+                {
+                    self.volume_path = self.image_out.trim().to_string();
+                }
+            });
+            if self.imaging && !self.prog_text.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::ProgressBar::new(self.prog_frac)
+                            .desired_width(360.0)
+                            .show_percentage(),
+                    );
+                    ui.label(RichText::new(&self.prog_text).color(C_TEXT2));
+                });
+            }
+        });
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(t(lang, "DiskPartTitle")).strong().color(C_TEXT));
+            ui.label(RichText::new(t(lang, "DiskPartHint")).color(C_TEXT2).size(11.0));
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        idle,
+                        egui::Button::new(RichText::new(t(lang, "DiskPartStart")).color(C_WHITE))
+                            .fill(C_ACCENT.linear_multiply(0.75)),
+                    )
+                    .clicked()
+                {
+                    self.start_partition_scan();
+                }
+                if self.part_scanning && ui.button(t(lang, "Stop")).clicked() {
+                    self.part_cancel.store(true, Ordering::Relaxed);
+                }
+                ui.label(
+                    RichText::new(tf(lang, "DiskPartCount", &[Arg::from(self.part_hits.len())]))
+                        .color(C_TEXT2),
+                );
+            });
+            if self.part_scanning && !self.prog_text.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::ProgressBar::new(self.prog_frac)
+                            .desired_width(360.0)
+                            .show_percentage(),
+                    );
+                    ui.label(RichText::new(&self.prog_text).color(C_TEXT2));
+                });
+            }
+        });
+        ui.add_space(4.0);
+
+        let target: Option<String> = self.part_selected.and_then(|i| {
+            self.part_hits.get(i).map(|h| {
+                let base = self
+                    .volume_path
+                    .split('@')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                format!("{}@0x{:X}+0x{:X}", base, h.offset, h.size)
+            })
+        });
+        if let Some(tgt) = &target {
+            if ui
+                .add_enabled(idle, egui::Button::new(t(lang, "DiskPartUse")))
+                .clicked()
+            {
+                self.volume_path = tgt.clone();
+                self.log(tf(lang, "LogPartTarget", &[Arg::from(tgt.as_str())]));
+            }
+            ui.label(RichText::new(tgt.as_str()).color(C_TEXT2).monospace().size(11.0));
+        }
+        let avail_h = (ui.available_height() - 2.0).max(60.0);
+        egui::ScrollArea::vertical()
+            .id_salt("part_list_scroll")
+            .max_height(avail_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (i, h) in self.part_hits.iter().enumerate() {
+                    let text = format!(
+                        "#{:<3} {:#014X}  {:>10}  {:<7} [{}] {}",
+                        i + 1,
+                        h.offset,
+                        fmt_size(h.size),
+                        h.kind,
+                        h.source,
+                        h.note
+                    );
+                    if ui
+                        .selectable_label(
+                            self.part_selected == Some(i),
+                            RichText::new(text).monospace().size(12.0),
+                        )
+                        .clicked()
+                    {
+                        self.part_selected = Some(i);
+                    }
+                }
+            });
+    }
+
+    // ------------------------------------------------------- preview window
+
+    fn ui_preview_window(&mut self, ctx: &egui::Context) {
+        let lang = self.lang;
+        let mut set_mode: Option<PreviewMode> = None;
+        let mut open;
+        if let Some(pv) = self.preview.as_ref() {
+            open = pv.open;
+            egui::Window::new(t(lang, "PreviewTitle"))
+                .open(&mut open)
+                .default_size([980.0, 640.0])
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(clip_str(&pv.title, 70)).strong().color(C_TEXT));
+                        ui.label(
+                            RichText::new(format!(
+                                "{} ({} B)",
+                                fmt_size(pv.total_size),
+                                pv.total_size
+                            ))
+                            .color(C_TEXT2),
+                        );
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        let (d, ff, z) = pv.clusters;
+                        ui.label(
+                            RichText::new(tf(
+                                lang,
+                                "PreviewStats",
+                                &[
+                                    Arg::from(d),
+                                    Arg::from(ff),
+                                    Arg::from(z),
+                                    Arg::from(pv.cluster_size),
+                                ],
+                            ))
+                            .color(C_TEXT2),
+                        );
+                        if pv.truncated {
+                            ui.label(RichText::new(t(lang, "PreviewTruncated")).color(C_AMBER));
+                        }
+                        if ui
+                            .selectable_label(
+                                self.preview_mode == PreviewMode::Hex,
+                                t(lang, "PreviewHex"),
+                            )
+                            .clicked()
+                        {
+                            set_mode = Some(PreviewMode::Hex);
+                        }
+                        if ui
+                            .selectable_label(
+                                self.preview_mode == PreviewMode::Text,
+                                t(lang, "PreviewText"),
+                            )
+                            .clicked()
+                        {
+                            set_mode = Some(PreviewMode::Text);
+                        }
+                    });
+                    if let Some(img) = &pv.image {
+                        ui.separator();
+                        let (w, h) = pv.image_dims;
+                        let s = (600.0 / w.max(1) as f32).min(1.0);
+                        ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                            img.id(),
+                            egui::vec2(w as f32 * s, h as f32 * s),
+                        )));
+                    } else if let Some(err) = &pv.image_err {
+                        ui.label(RichText::new(err.as_str()).color(C_AMBER));
+                    }
+                    ui.separator();
+                    match self.preview_mode {
+                        PreviewMode::Hex => {
+                            let rows = (pv.data.len() + 15) / 16;
+                            egui::ScrollArea::vertical()
+                                .id_salt("preview_hex_scroll")
+                                .auto_shrink([false, false])
+                                .max_height(ui.available_height().max(120.0))
+                                .show_rows(ui, 16.0, rows, |ui, range| {
+                                    for r in range {
+                                        let start = r * 16;
+                                        let end = (start + 16).min(pv.data.len());
+                                        let (off, hex, asc) =
+                                            preview::hex_row(start as u64, &pv.data[start..end]);
+                                        ui.label(
+                                            RichText::new(format!("{}  {} |{}|", off, hex, asc))
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(C_TEXT),
+                                        );
+                                    }
+                                });
+                        }
+                        PreviewMode::Text => {
+                            let text = String::from_utf8_lossy(&pv.data).into_owned();
+                            egui::ScrollArea::vertical()
+                                .id_salt("preview_text_scroll")
+                                .auto_shrink([false, false])
+                                .max_height(ui.available_height().max(120.0))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(text)
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(C_TEXT),
+                                    );
+                                });
+                        }
+                    }
+                });
+        } else {
+            return;
+        }
+        if let Some(m) = set_mode {
+            self.preview_mode = m;
+        }
+        if let Some(pv) = self.preview.as_mut() {
+            pv.open = open;
+        }
+        if !open {
+            self.preview = None;
+        }
+    }
+
     fn ui_settings_tab(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang;
         let mut changed = false;
@@ -2353,6 +3099,74 @@ impl App {
                     .changed()
                 {
                     changed = true;
+                }
+            });
+            ui.add_space(8.0);
+            ui.group(|ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(t(lang, "SetRecoverPolicy")).strong().color(C_TEXT));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(t(lang, "SetNameConflict")).color(C_TEXT2));
+                    egui::ComboBox::from_id_salt("conflict_combo")
+                        .selected_text(t(lang, conflict_key(self.rc_conflict)))
+                        .show_ui(ui, |ui| {
+                            for c in [
+                                NameConflict::Rename,
+                                NameConflict::Skip,
+                                NameConflict::Overwrite,
+                                NameConflict::OverwriteOlder,
+                                NameConflict::OverwriteSmaller,
+                                NameConflict::OverwriteBigger,
+                            ] {
+                                if ui
+                                    .selectable_label(self.rc_conflict == c, t(lang, conflict_key(c)))
+                                    .clicked()
+                                {
+                                    self.rc_conflict = c;
+                                    changed = true;
+                                }
+                            }
+                        });
+                });
+                if ui
+                    .checkbox(&mut self.rc_skip_bad, t(lang, "SetSkipBad"))
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(t(lang, "SetBadFill")).color(C_TEXT2));
+                    if ui.selectable_label(self.rc_bad_fill == 0x00, "00").clicked() {
+                        self.rc_bad_fill = 0x00;
+                        changed = true;
+                    }
+                    if ui.selectable_label(self.rc_bad_fill == 0xFF, "FF").clicked() {
+                        self.rc_bad_fill = 0xFF;
+                        changed = true;
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            ui.group(|ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(t(lang, "SetCustomTypes")).strong().color(C_TEXT));
+                let path_txt = filetypes::custom_types_path().to_string_lossy().to_string();
+                ui.label(
+                    RichText::new(tf(
+                        lang,
+                        "SetCustomTypesInfo",
+                        &[Arg::from(self.custom_types_count), Arg::from(path_txt.as_str())],
+                    ))
+                    .color(C_TEXT2)
+                    .size(11.0),
+                );
+                if ui.button(t(lang, "SetCustomReload")).clicked() {
+                    let (n, errs) = filetypes::load_custom_types();
+                    self.custom_types_count = n;
+                    self.log(tf(lang, "LogCustomTypes", &[Arg::from(n)]));
+                    for e in errs.iter().take(5) {
+                        self.log(tf(lang, "LogCustomTypeErr", &[Arg::from(e.as_str())]));
+                    }
                 }
             });
             ui.add_space(8.0);
@@ -2463,6 +3277,7 @@ impl eframe::App for App {
         match self.tab {
             Tab::Mft => self.ui_mft_tab(&mut cui),
             Tab::Carve => self.ui_carve_tab(&mut cui),
+            Tab::Disk => self.ui_disk_tab(&mut cui),
             Tab::Settings => self.ui_settings_tab(&mut cui),
         }
         let log_rect = Rect::from_min_size(
@@ -2475,5 +3290,6 @@ impl eframe::App for App {
                 .layout(Layout::top_down(egui::Align::LEFT)),
         );
         self.ui_log_area(&mut log_ui);
+        self.ui_preview_window(&ctx);
     }
 }

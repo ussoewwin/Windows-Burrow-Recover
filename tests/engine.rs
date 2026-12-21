@@ -601,6 +601,7 @@ fn synthetic_ntfs_scan_recover_carve() {
         std::slice::from_ref(free_hit),
         &dir.join("raw_out"),
         false,
+        &recover::RecoverOptions::default(),
         &cancel,
         &|_| {},
     )
@@ -654,7 +655,7 @@ fn synthetic_ntfs_scan_recover_carve() {
         .filter(|e| !e.is_dir && (e.resident || !e.runs.is_empty()))
         .cloned()
         .collect();
-    let report = recover::recover_entries(img, &entries, &out_dir, false, &cancel, &|_| {})
+    let report = recover::recover_entries(img, &entries, &out_dir, false, &recover::RecoverOptions::default(), &cancel, &|_| {})
         .expect("recover ok");
     assert!(report.errors.is_empty(), "errors={:?}", report.errors);
     assert_eq!(report.files.len(), 5);
@@ -709,7 +710,7 @@ fn synthetic_ntfs_scan_recover_carve() {
         .filter(|e| e.name == "deleted.txt")
         .cloned()
         .collect();
-    let rtree = recover::recover_entries(img, &one, &out_tree, true, &cancel, &|_| {})
+    let rtree = recover::recover_entries(img, &one, &out_tree, true, &recover::RecoverOptions::default(), &cancel, &|_| {})
         .expect("tree recover ok");
     assert_eq!(rtree.files.len(), 1);
     let tp = std::path::PathBuf::from(&rtree.files[0].path);
@@ -757,7 +758,7 @@ fn synthetic_ntfs_scan_recover_carve() {
         .all(|h| matches!(h.kind.as_str(), "png" | "zip" | "7z" | "bmp" | "gif" | "riff" | "sqlite" | "mp4")));
 
     let carved_dir = dir.join("carved");
-    let crep = carve::recover_hits(img, &[png.clone(), zip.clone()], &carved_dir, &cancel, &|_| {})
+    let crep = carve::recover_hits(img, &[png.clone(), zip.clone()], &carved_dir, &recover::RecoverOptions::default(), &cancel, &|_| {})
         .expect("carve recover ok");
     assert_eq!(crep.files.len(), 2);
     let png_file = crep.files.iter().find(|f| f.name == png.name).unwrap();
@@ -1113,6 +1114,229 @@ fn terminator_cache_reads_forward_region_once() {
         "forward search was not cached: {:?}",
         elapsed
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------- custom file types (filetypes.txt)
+
+#[test]
+fn custom_filetype_carving() {
+    use burrowrecover::carve;
+    use burrowrecover::filetypes::{set_custom_types, CustomType};
+    use burrowrecover::volume::Volume;
+
+    let dir = std::env::temp_dir().join(format!("wdr_custom_ft_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img_path = dir.join("ft.img");
+    let total = 1024 * 1024usize;
+    let mut img = vec![0u8; total];
+
+    // object: signature "MYFMT" + payload + end marker "END!"
+    let mut obj: Vec<u8> = Vec::new();
+    obj.extend_from_slice(b"MYFMT");
+    obj.extend_from_slice(&[0x41u8; 100]);
+    obj.extend_from_slice(b"END!");
+    let off = 5000usize;
+    img[off..off + obj.len()].copy_from_slice(&obj);
+    std::fs::write(&img_path, &img).unwrap();
+
+    let vol = Volume::open(img_path.to_str().unwrap()).unwrap();
+    let cancel = AtomicBool::new(false);
+    let r1 = carve::carve_runs(
+        &vol,
+        4096,
+        &[(0u64, (total / 4096) as u64)],
+        512 * 1024 * 1024,
+        None,
+        &cancel,
+        &|_| {},
+    )
+    .unwrap();
+    assert!(r1.hits.iter().all(|h| h.kind != "myf"), "no custom type registered yet");
+
+    set_custom_types(vec![CustomType {
+        id: "myf".to_string(),
+        ext: "myf".to_string(),
+        sig: b"MYFMT".to_vec(),
+        sig_offset: 0,
+        end: b"END!".to_vec(),
+        description: String::new(),
+    }]);
+    let r2 = carve::carve_runs(
+        &vol,
+        4096,
+        &[(0u64, (total / 4096) as u64)],
+        512 * 1024 * 1024,
+        None,
+        &cancel,
+        &|_| {},
+    )
+    .unwrap();
+    let h = r2
+        .hits
+        .iter()
+        .find(|h| h.kind == "myf")
+        .expect("custom hit expected");
+    assert_eq!(h.start, off as u64);
+    assert_eq!(h.size, obj.len() as u64);
+    assert_eq!(h.ext, "myf");
+    assert!(h.name.starts_with("carved_myf_"));
+
+    set_custom_types(Vec::new());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------- recovery options
+
+#[test]
+fn conflict_policies() {
+    use burrowrecover::recover::{resolve_dest, NameConflict};
+
+    let dir = std::env::temp_dir().join(format!("wdr_conflict_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let existing = dir.join("a.txt");
+    std::fs::write(&existing, b"12345").unwrap();
+
+    // no conflict -> plain path for every policy
+    assert_eq!(
+        resolve_dest(&dir, "new.txt", 0, 10, NameConflict::Skip),
+        Some(dir.join("new.txt"))
+    );
+
+    // Rename -> numbered alternative
+    let r = resolve_dest(&dir, "a.txt", 0, 10, NameConflict::Rename).unwrap();
+    assert_ne!(r, existing);
+    assert!(r.exists() == false);
+
+    // Skip -> None
+    assert!(resolve_dest(&dir, "a.txt", 0, 10, NameConflict::Skip).is_none());
+
+    // Overwrite -> same path
+    assert_eq!(
+        resolve_dest(&dir, "a.txt", 0, 10, NameConflict::Overwrite),
+        Some(existing.clone())
+    );
+
+    // OverwriteSmaller: existing (5) < new (10) -> overwrite; new (3) -> skip
+    assert_eq!(
+        resolve_dest(&dir, "a.txt", 0, 10, NameConflict::OverwriteSmaller),
+        Some(existing.clone())
+    );
+    assert!(resolve_dest(&dir, "a.txt", 0, 3, NameConflict::OverwriteSmaller).is_none());
+
+    // OverwriteBigger: existing (5) > new (3) -> overwrite; new (10) -> skip
+    assert_eq!(
+        resolve_dest(&dir, "a.txt", 0, 3, NameConflict::OverwriteBigger),
+        Some(existing.clone())
+    );
+    assert!(resolve_dest(&dir, "a.txt", 0, 10, NameConflict::OverwriteBigger).is_none());
+
+    // OverwriteOlder: existing file modified now; an entry modified in 1970 is older -> skip
+    // FILETIME for 1970-01-01 = 11644473600 s * 10^7
+    assert!(resolve_dest(&dir, "a.txt", 116444736000000000, 10, NameConflict::OverwriteOlder).is_none());
+    // unknown timestamps -> overwrite
+    assert_eq!(
+        resolve_dest(&dir, "a.txt", 0, 10, NameConflict::OverwriteOlder),
+        Some(existing.clone())
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------- image creation + range syntax
+
+#[test]
+fn image_creation_and_range_view() {
+    use burrowrecover::image;
+    use burrowrecover::volume::Volume;
+
+    let dir = std::env::temp_dir().join(format!("wdr_image_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img_path = dir.join("src.img");
+    write_image(&img_path);
+    let img = std::fs::read(&img_path).unwrap();
+    let out_path = dir.join("copy.img");
+
+    let cancel = AtomicBool::new(false);
+    let rep = image::create_image(
+        img_path.to_str().unwrap(),
+        &out_path,
+        None,
+        &cancel,
+        &|_| {},
+    )
+    .expect("image creation");
+    assert_eq!(rep.bytes, img.len() as u64);
+    assert_eq!(rep.bad_chunks, 0);
+    let copied = std::fs::read(&out_path).unwrap();
+    assert_eq!(copied, img, "image must be byte-identical");
+
+    // range view: path@offset+size
+    let range_path = format!("{}@0x1000+0x2000", img_path.to_str().unwrap());
+    let vol = Volume::open(&range_path).unwrap();
+    assert_eq!(vol.base, 0x1000);
+    assert_eq!(vol.size, 0x2000);
+    let mut buf = vec![0u8; 64];
+    let n = vol.read_at(0, &mut buf).unwrap();
+    assert_eq!(n, 64);
+    assert_eq!(&buf[..], &img[0x1000..0x1000 + 64]);
+
+    // a boot-aligned range (offset 0) is a valid scan target
+    let range2 = format!("{}@0+0x100000", img_path.to_str().unwrap());
+    let (v2, fsdet) = burrowrecover::fsdetect::open_any(&range2).unwrap();
+    assert_eq!(fsdet.name, "NTFS");
+    assert_eq!(v2.size, 0x100000);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------- lost partition scan
+
+#[test]
+fn partition_scan_finds_ntfs() {
+    use burrowrecover::partition;
+
+    let dir = std::env::temp_dir().join(format!("wdr_part_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img_path = dir.join("part.img");
+    write_image(&img_path);
+    let mut img = std::fs::read(&img_path).unwrap();
+    // boot signature required by the partition scanner
+    img[510] = 0x55;
+    img[511] = 0xAA;
+    std::fs::write(&img_path, &img).unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let ps = partition::scan_partitions(img_path.to_str().unwrap(), &cancel, &|_| {}).unwrap();
+    let hit = ps
+        .hits
+        .iter()
+        .find(|h| h.kind == "NTFS" && h.offset == 0)
+        .expect("NTFS hit at offset 0");
+    assert_eq!(hit.size, img.len() as u64);
+
+    // write an MBR partition entry pointing at offset 1 MiB and place a copy
+    // of the NTFS boot sector there; the partition scan must report both.
+    let mut img2 = img.clone();
+    img2.resize(2 * 1024 * 1024, 0);
+    let p_off = 1024 * 1024usize;
+    img2[p_off..p_off + 512].copy_from_slice(&img[0..512]);
+    // MBR entry 1: type 0x07, LBA start = p_off/512, sectors = 2048
+    img2[446 + 4] = 0x07;
+    img2[446 + 8..446 + 12].copy_from_slice(&((p_off / 512) as u32).to_le_bytes());
+    img2[446 + 12..446 + 16].copy_from_slice(&2048u32.to_le_bytes());
+    img2[510] = 0x55;
+    img2[511] = 0xAA;
+    let img2_path = dir.join("part2.img");
+    std::fs::write(&img2_path, &img2).unwrap();
+    let ps2 = partition::scan_partitions(img2_path.to_str().unwrap(), &cancel, &|_| {}).unwrap();
+    assert!(ps2.hits.iter().any(|h| h.source == "MBR" && h.offset == p_off as u64));
+    assert!(ps2.hits.iter().any(|h| h.kind == "NTFS" && h.offset == p_off as u64));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

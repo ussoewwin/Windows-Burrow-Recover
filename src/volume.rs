@@ -40,6 +40,11 @@ pub struct Volume {
     pub raw: bool,
     pub align: u64,
     pub size: u64,
+    /// Byte offset of this view inside the underlying object (0 = whole object).
+    /// A path such as `D:@1048576+500000000` selects a sub-range (partition view).
+    pub base: u64,
+    /// Explicit range length from the `@offset+size` syntax (0 = none).
+    pub limit: u64,
     alt: Vec<AltReader>,
 }
 
@@ -158,7 +163,8 @@ fn count_data_clusters(buf: &[u8], cs: usize) -> usize {
 
 impl Volume {
     pub fn open(input: &str) -> Result<Volume, String> {
-        let path = normalize_volume_path(input);
+        let (main_part, base, limit) = split_range_syntax(input.trim());
+        let path = normalize_volume_path(main_part);
         if path.is_empty() {
             return Err("ボリュームパスが空です".to_string());
         }
@@ -173,19 +179,56 @@ impl Volume {
                 format!("ファイルを開けません: {} ({})", path, e)
             }
         })?;
-        let size = if raw {
+        let mut size = if raw {
             0
         } else {
             file.metadata().map(|m| m.len()).unwrap_or(0)
         };
+        if limit > 0 {
+            size = if size > 0 { size.min(limit) } else { limit };
+        }
         Ok(Volume {
             file,
             path,
             raw,
             align: 512,
             size,
+            base,
+            limit,
             alt: Vec::new(),
         })
+    }
+
+    /// Total length of the underlying object: the whole device for raw
+    /// volumes (IOCTL_DISK_GET_LENGTH_INFO), the file length for image files.
+    pub fn total_length(&self) -> Option<u64> {
+        if self.raw {
+            let mut info: i64 = 0;
+            let mut returned: u32 = 0;
+            let ok = unsafe {
+                DeviceIoControl(
+                    self.file.as_raw_handle() as _,
+                    0x0007_405C,
+                    std::ptr::null(),
+                    0,
+                    &mut info as *mut i64 as *mut core::ffi::c_void,
+                    8,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok != 0 && info > 0 {
+                Some(info as u64)
+            } else if self.size > 0 {
+                Some(self.size)
+            } else {
+                None
+            }
+        } else if self.size > 0 {
+            Some(self.size)
+        } else {
+            None
+        }
     }
 
     /// Open the alternate raw read paths (direct unbuffered + physical drive).
@@ -204,7 +247,7 @@ impl Volume {
             self.alt.push(AltReader {
                 name: "direct".to_string(),
                 file: f,
-                base: 0,
+                base: self.base,
                 align,
             });
         }
@@ -216,7 +259,7 @@ impl Volume {
                 self.alt.push(AltReader {
                     name: format!("physical{}", disk),
                     file: pf,
-                    base: start,
+                    base: start.saturating_add(self.base),
                     align: align_phys,
                 });
             }
@@ -261,7 +304,15 @@ impl Volume {
     }
 
     pub fn set_size(&mut self, size: u64) {
-        self.size = size;
+        self.size = if self.limit > 0 {
+            if size == 0 {
+                self.limit
+            } else {
+                size.min(self.limit)
+            }
+        } else {
+            size
+        };
     }
 
     /// Read up to `buf.len()` bytes at `offset`. Returns the number of bytes read.
@@ -272,10 +323,10 @@ impl Volume {
         if !self.raw {
             let mut total = 0usize;
             while total < buf.len() {
-                match self
-                    .file
-                    .seek_read(&mut buf[total..], offset.saturating_add(total as u64))
-                {
+                match self.file.seek_read(
+                    &mut buf[total..],
+                    self.base.saturating_add(offset).saturating_add(total as u64),
+                ) {
                     Ok(0) => break,
                     Ok(n) => total += n,
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -284,7 +335,7 @@ impl Volume {
             }
             return Ok(total);
         }
-        read_aligned_raw(&self.file, 0, self.align, self.size, offset, buf)
+        read_aligned_raw(&self.file, self.base, self.align, self.size, offset, buf)
     }
 
     /// Re-read `buf` through every alternate path and keep the result with the
@@ -345,6 +396,34 @@ impl Volume {
         }
         Ok(())
     }
+}
+
+fn parse_u64_auto(s: &str) -> Option<u64> {
+    let t = s.trim();
+    if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u64::from_str_radix(h, 16).ok()
+    } else {
+        t.parse::<u64>().ok()
+    }
+}
+
+/// Split the optional `@offset+size` range suffix of a volume path.
+/// `D:@0x100000+0x40000000` -> ("D:", 0x100000, 0x40000000). Malformed
+/// suffixes are left in the path.
+pub fn split_range_syntax(input: &str) -> (&str, u64, u64) {
+    if let Some(at) = input.rfind('@') {
+        let suffix = &input[at + 1..];
+        if let Some((o, l)) = suffix.split_once('+') {
+            if let (Some(off), Some(len)) = (parse_u64_auto(o), parse_u64_auto(l)) {
+                if len > 0 {
+                    return (&input[..at], off, len);
+                }
+            }
+        } else if let Some(off) = parse_u64_auto(suffix) {
+            return (&input[..at], off, 0);
+        }
+    }
+    (input, 0, 0)
 }
 
 /// Turn user input such as `D:`, `D:\`, `\\.\D:` into a device path.

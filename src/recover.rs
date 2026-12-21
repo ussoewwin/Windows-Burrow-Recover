@@ -23,6 +23,60 @@ pub struct RecoverProgress {
     pub current: String,
 }
 
+/// Duplicate file name policy when the destination already exists.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NameConflict {
+    Rename,
+    Skip,
+    Overwrite,
+    OverwriteOlder,
+    OverwriteSmaller,
+    OverwriteBigger,
+}
+
+impl NameConflict {
+    pub fn key(self) -> &'static str {
+        match self {
+            NameConflict::Rename => "rename",
+            NameConflict::Skip => "skip",
+            NameConflict::Overwrite => "overwrite",
+            NameConflict::OverwriteOlder => "older",
+            NameConflict::OverwriteSmaller => "smaller",
+            NameConflict::OverwriteBigger => "bigger",
+        }
+    }
+    pub fn from_key(s: &str) -> NameConflict {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "skip" => NameConflict::Skip,
+            "overwrite" => NameConflict::Overwrite,
+            "older" => NameConflict::OverwriteOlder,
+            "smaller" => NameConflict::OverwriteSmaller,
+            "bigger" => NameConflict::OverwriteBigger,
+            _ => NameConflict::Rename,
+        }
+    }
+}
+
+/// Recovery policy: duplicate-name handling and bad-sector handling.
+#[derive(Clone, Debug)]
+pub struct RecoverOptions {
+    pub conflict: NameConflict,
+    /// Skip files that contain unreadable chunks (bad sectors).
+    pub skip_bad: bool,
+    /// Fill byte written for unreadable chunks (0x00 or 0xFF).
+    pub bad_fill: u8,
+}
+
+impl Default for RecoverOptions {
+    fn default() -> Self {
+        RecoverOptions {
+            conflict: NameConflict::Rename,
+            skip_bad: false,
+            bad_fill: 0,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RecoveredFile {
     pub name: String,
@@ -57,6 +111,10 @@ impl RecoveredFile {
 pub struct RecoverReport {
     pub files: Vec<RecoveredFile>,
     pub errors: Vec<(String, String)>,
+    /// Files skipped because of the duplicate-name policy.
+    pub skipped: usize,
+    /// Files skipped because unreadable chunks were found (`skip_bad`).
+    pub skipped_bad: usize,
 }
 
 pub fn classify_cluster(blk: &[u8]) -> u8 {
@@ -139,6 +197,68 @@ pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{}_{}", std::process::id(), name))
 }
 
+/// FILETIME (100 ns ticks since 1601) to Unix seconds, if valid.
+fn ft_to_unix(ft: u64) -> Option<u64> {
+    if ft == 0 {
+        return None;
+    }
+    let secs = (ft as i128) / 10_000_000 - 11_644_473_600i128;
+    if secs < 0 {
+        None
+    } else {
+        Some(secs as u64)
+    }
+}
+
+/// Destination path for one file according to the duplicate-name policy.
+/// Returns None when the file must be skipped.
+pub fn resolve_dest(
+    dir: &Path,
+    name: &str,
+    entry_modified_ft: u64,
+    new_size: u64,
+    conflict: NameConflict,
+) -> Option<PathBuf> {
+    let p = dir.join(name);
+    if !p.exists() {
+        return Some(p);
+    }
+    match conflict {
+        NameConflict::Rename => Some(unique_path(dir, name)),
+        NameConflict::Skip => None,
+        NameConflict::Overwrite => Some(p),
+        NameConflict::OverwriteOlder => {
+            let existing = std::fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs());
+            match (existing, ft_to_unix(entry_modified_ft)) {
+                (Some(old), Some(new_t)) if new_t > old => Some(p),
+                (Some(_), Some(_)) => None,
+                // Unknown timestamps: overwrite.
+                _ => Some(p),
+            }
+        }
+        NameConflict::OverwriteSmaller => {
+            let old_len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(u64::MAX);
+            if old_len < new_size {
+                Some(p)
+            } else {
+                None
+            }
+        }
+        NameConflict::OverwriteBigger => {
+            let old_len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            if old_len > new_size {
+                Some(p)
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// Destination directory for an entry. When `preserve_tree` is set the
 /// reconstructed full path is mirrored below `out_dir` (drive prefix removed,
 /// each component sanitized). Falls back to `out_dir` for root-level files or
@@ -194,6 +314,7 @@ fn recover_byte_range(
     start: u64,
     total_len: u64,
     cs: u64,
+    bad_fill: u8,
     cancel: &AtomicBool,
 ) -> Result<RecoveredFile, String> {
     let mut f = File::create(dest).map_err(|err| format!("{}: {}", dest.display(), err))?;
@@ -227,7 +348,7 @@ fn recover_byte_range(
             }
         } else {
             for b in buf.iter_mut() {
-                *b = 0;
+                *b = bad_fill;
             }
             if let Some(name) = vol.try_alternates(pos, &mut buf, cs as usize) {
                 alt_reads += 1;
@@ -274,6 +395,7 @@ pub fn recover_entries(
     entries: &[MftEntry],
     out_dir: &Path,
     preserve_tree: bool,
+    opts: &RecoverOptions,
     cancel: &AtomicBool,
     progress: &dyn Fn(RecoverProgress),
 ) -> Result<RecoverReport, String> {
@@ -312,7 +434,13 @@ pub fn recover_entries(
                 continue;
             }
         }
-        let dest = unique_path(&dest_dir, &base_name);
+        let dest = match resolve_dest(&dest_dir, &base_name, e.modified, e.size, opts.conflict) {
+            Some(d) => d,
+            None => {
+                report.skipped += 1;
+                continue;
+            }
+        };
 
         if e.resident {
             let n = (e.size as usize).min(e.resident_data.len());
@@ -345,10 +473,18 @@ pub fn recover_entries(
                 bs,
                 e.byte_len.min(e.size),
                 cs,
+                opts.bad_fill,
                 cancel,
             );
             match res {
-                Ok(rf) => report.files.push(rf),
+                Ok(rf) => {
+                    if rf.bad_chunks > 0 && opts.skip_bad {
+                        let _ = std::fs::remove_file(&dest);
+                        report.skipped_bad += 1;
+                    } else {
+                        report.files.push(rf);
+                    }
+                }
                 Err(err) => {
                     if err == CANCELLED {
                         return Err(err);
@@ -409,7 +545,7 @@ pub fn recover_entries(
                             }
                         } else {
                             for b in buf.iter_mut() {
-                                *b = 0;
+                                *b = opts.bad_fill;
                             }
                             if let Some(name) = vol.try_alternates(off, &mut buf, cs as usize) {
                                 alt_reads += 1;
@@ -463,7 +599,14 @@ pub fn recover_entries(
         })();
 
         match res {
-            Ok(rf) => report.files.push(rf),
+            Ok(rf) => {
+                if rf.bad_chunks > 0 && opts.skip_bad {
+                    let _ = std::fs::remove_file(&dest);
+                    report.skipped_bad += 1;
+                } else {
+                    report.files.push(rf);
+                }
+            }
             Err(err) => {
                 if err == CANCELLED {
                     return Err(err);

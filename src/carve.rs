@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use memchr::memmem::{self, Finder};
 
 use crate::filetypes::CustomType;
-use crate::recover::{unique_path, RecoverProgress, RecoveredFile, RecoverReport};
+use crate::recover::{RecoverOptions, RecoverProgress, RecoveredFile, RecoverReport};
 use crate::scan::{read_bitmap, read_mft_runlist, CANCELLED};
 use crate::volume::Volume;
 
@@ -1348,6 +1348,7 @@ pub fn recover_hits(
     volume_path: &str,
     hits: &[CarveHit],
     out_dir: &Path,
+    opts: &RecoverOptions,
     cancel: &AtomicBool,
     progress: &dyn Fn(RecoverProgress),
 ) -> Result<RecoverReport, String> {
@@ -1372,7 +1373,13 @@ pub fn recover_hits(
             total,
             current: h.name.clone(),
         });
-        let dest = unique_path(out_dir, &h.name);
+        let dest = match crate::recover::resolve_dest(out_dir, &h.name, 0, h.size, opts.conflict) {
+            Some(d) => d,
+            None => {
+                report.skipped += 1;
+                continue;
+            }
+        };
         let res: Result<u64, String> = (|| {
             let mut f =
                 File::create(&dest).map_err(|e| format!("{}: {}", dest.display(), e))?;

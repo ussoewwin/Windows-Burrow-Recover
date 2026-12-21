@@ -1,0 +1,13 @@
+# BurrowRecover custom file types (filetypes.txt)
+#
+# One type per line:   ext|signature-hex[@offset]|end-hex|description
+#   ext          file extension used for carved names (carved_<ext>_<offset>.<ext>)
+#   signature    hex bytes, optionally @offset bytes from the file start
+#   end          hex bytes ending the object (carving stops right after it)
+#   description  free text
+#
+# Lines starting with '#' are ignored. Reload from Settings after editing.
+#
+# Examples (remove the leading '#' to enable):
+# myf|DE AD BE EF@4|FF 00 FF|Example format (signature at offset 4)
+# tlv|54 4C 56 31|00 00 00 00|Example stream with zero terminator

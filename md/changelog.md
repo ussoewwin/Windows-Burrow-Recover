@@ -11,7 +11,13 @@
 - **TRIM-aware raw reads**: clusters of deleted entries are read from the raw volume regardless of `$Bitmap` state; per-cluster data survival is measured and logged.
 - **Live fragment salvage**: multi-pass keyword search (UTF-8 and UTF-16LE) over free clusters or the whole volume with immediate window capture around every hit (`salvage_p<pass>_<offset>.bin`).
 - **Signature carving / Known File Types**: ZIP (PK local header + EOCD), PNG (IHDR + IEND), JPEG (FFD8FF + FFD9), PDF (`%PDF-` + `%%EOF`), 7z (next-header offset + size), BMP (header file size), GIF (block parser to the 0x3B trailer), RIFF WAV/AVI/WEBP (size field), SQLite (page size x page count) and ISO BMFF MP4/MOV/HEIC (atom walk) carving with selectable hits and recovery.
-- **Bad-sector tolerant recovery**: chunk reads retried 3 times, then retried through alternate raw paths, then filled with 0x00 and counted as unreadable chunks so the remaining data still recovers.
+- **Custom file types (`filetypes.txt`)**: user-defined signatures (`ext|signature-hex[@offset]|end-hex|description`) added to the Known File Types pass, reloadable from Settings.
+- **Preview / hex viewer**: first 64 KiB of a selected entry shown as hex dump + ASCII or text with cluster classification; PNG/JPEG/BMP/GIF entries decoded as a picture.
+- **Recovery options**: duplicate-name policy (Rename / Skip / Overwrite / Overwrite if older / smaller / bigger), skip files with bad sectors, selectable bad-sector fill byte (0x00 / 0xFF).
+- **Disk images**: byte-for-byte image creation of the target volume with bad-chunk retry/fill; the image can be used as the scan target.
+- **Lost-partition scan**: MBR/GPT tables and filesystem boot sectors/superblocks (NTFS, FAT, exFAT, ReFS, Ext, HFS/HFS+, APFS, ISO9660) listed as candidate partitions; selected partition applied through the `path@offset+size` range syntax.
+- **Recovery lists**: export checked (or all visible) entries to a text list and load it back to mark matching entries.
+- **Bad-sector tolerant recovery**: chunk reads retried 3 times, then retried through alternate raw paths, then filled with the configured fill byte (0x00 by default) and counted as unreadable chunks so the remaining data still recovers.
 - **Folder structure preservation**: optional (default on) recovery that recreates the reconstructed directory tree below the output folder.
 - **Wildcard file masks**: filter box accepts semicolon-separated `*` / `?` masks (e.g. `*.jpg;*.docx`).
 - **Volume Shadow Copy sources**: `vssadmin list shadows` parsing, shadow copy volumes offered in the target selector.

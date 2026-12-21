@@ -162,7 +162,7 @@ fn fat16_scan_and_recover() {
         .filter(|e| !e.is_dir && e.size > 0)
         .cloned()
         .collect();
-    let rep = recover::recover_entries(p, &sel, &out, false, &cancel, &|_| {}).unwrap();
+    let rep = recover::recover_entries(p, &sel, &out, false, &recover::RecoverOptions::default(), &cancel, &|_| {}).unwrap();
     assert!(rep.errors.is_empty(), "errors={:?}", rep.errors);
     let f1 = rep
         .files
@@ -300,7 +300,7 @@ fn exfat_scan_and_recover() {
         .filter(|e| !e.is_dir && e.size > 0)
         .cloned()
         .collect();
-    let rep = recover::recover_entries(p, &sel, &out, false, &cancel, &|_| {}).unwrap();
+    let rep = recover::recover_entries(p, &sel, &out, false, &recover::RecoverOptions::default(), &cancel, &|_| {}).unwrap();
     assert!(rep.errors.is_empty(), "errors={:?}", rep.errors);
     let rf = rep
         .files
@@ -451,7 +451,7 @@ fn ext_scan_and_recover() {
     assert_eq!(d1.runs[0].clusters, 2);
 
     let out = dir.join("out");
-    let rep = recover::recover_entries(p, &res.entries, &out, false, &cancel, &|_| {}).unwrap();
+    let rep = recover::recover_entries(p, &res.entries, &out, false, &recover::RecoverOptions::default(), &cancel, &|_| {}).unwrap();
     assert!(rep.errors.is_empty(), "errors={:?}", rep.errors);
     let f1 = rep.files.iter().find(|f| f.name == "deleted.bin").unwrap();
     let got = std::fs::read(&f1.path).unwrap();
@@ -517,7 +517,7 @@ fn apfs_raw_file_search_recovers_png() {
     assert_eq!(e.size, 61);
 
     let out = dir.join("out");
-    let rep = recover::recover_entries(p, &[e.clone()], &out, false, &cancel, &|_| {}).unwrap();
+    let rep = recover::recover_entries(p, &[e.clone()], &out, false, &recover::RecoverOptions::default(), &cancel, &|_| {}).unwrap();
     assert!(rep.errors.is_empty(), "errors={:?}", rep.errors);
     let got = std::fs::read(&rep.files[0].path).unwrap();
     assert_eq!(got.len(), 61);
