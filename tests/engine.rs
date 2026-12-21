@@ -578,16 +578,17 @@ fn synthetic_ntfs_scan_recover_carve() {
         names
     );
     assert!(res.entries.len() > 6);
-    // Raw pass statistics and $Bitmap classification.
-    assert_eq!(res.raw_found, res.raw_listed, "no truncation expected");
+    // Raw pass statistics and $Bitmap classification: the hit in used cluster
+    // 30 is counted but not listed (it belongs to an existing file).
+    assert_eq!(res.raw_found, res.raw_listed + res.raw_in_use, "no truncation expected");
     assert!(!res.raw_truncated);
     assert_eq!(res.raw_in_use, 1, "only the PNG in used cluster 30 is in use");
-    let used_hit = res
-        .entries
-        .iter()
-        .find(|e| e.byte_start == Some(30 * CLUSTER as u64 + 100))
-        .expect("in-use raw hit");
-    assert_eq!(used_hit.clusters_free, Some(false));
+    assert!(
+        res.entries
+            .iter()
+            .all(|e| e.byte_start != Some(30 * CLUSTER as u64 + 100)),
+        "in-use hit must not be listed"
+    );
     let free_hit = res
         .entries
         .iter()
@@ -997,6 +998,7 @@ fn parallel_carve_across_chunk_boundaries() {
         4096,
         &[(0u64, (total / 4096) as u64)],
         512 * 1024 * 1024,
+        None,
         &cancel,
         &|_| {},
     )
@@ -1021,7 +1023,8 @@ fn parallel_carve_across_chunk_boundaries() {
         assert_eq!(h.size, *expected, "{} size at {:#X}", kind, off);
     }
     assert_eq!(res.scanned_bytes, total as u64);
-    assert_eq!(res.total_found, res.hits.len(), "no truncation expected");
+    assert_eq!(res.total_found, res.hits.len() + res.in_use, "no truncation expected");
+    assert_eq!(res.in_use, 0);
     assert!(!res.truncated);
 
     let _ = std::fs::remove_dir_all(&dir);

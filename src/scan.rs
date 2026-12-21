@@ -698,6 +698,7 @@ pub fn append_full_volume_raw(
         unit,
         &runs,
         max_size,
+        bitmap,
         cancel,
         &|cp| {
             progress(ScanProgress {
@@ -710,17 +711,16 @@ pub fn append_full_volume_raw(
     )?;
     let _ = drive_prefix(&vol.path);
     let base_no = 10_000_000_000u64 + entries.len() as u64;
+    // Hits in used clusters ($Bitmap) belong to existing files: `carve_runs`
+    // counts them and keeps only hits in free clusters (deleted candidates).
     let mut stats = RawScanStats {
         found: carve_res.total_found,
         listed: 0,
-        in_use: 0,
+        in_use: carve_res.in_use,
         truncated: carve_res.truncated,
     };
     for (i, h) in carve_res.hits.iter().enumerate() {
         let state = bitmap.map(|bm| !ntfs::bitmap_bit(bm, h.start / unit));
-        if state == Some(false) {
-            stats.in_use += 1;
-        }
         entries.push(MftEntry {
             record_no: base_no + i as u64,
             seq: 0,

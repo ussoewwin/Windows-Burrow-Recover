@@ -205,6 +205,7 @@ fn run_deep_sample(args: &[String]) -> i32 {
                 unit,
                 &runs,
                 max_mb.saturating_mul(1024 * 1024),
+                None,
                 &cancel,
                 &|_| {},
             );

@@ -90,8 +90,10 @@ pub struct CarveResult {
     pub scanned_bytes: u64,
     /// Every validated hit found, including those not kept because of the cap.
     pub total_found: usize,
-    /// True when `total_found > hits.len()` (cap reached).
+    /// True when `total_found > hits.len() + in_use` (cap reached).
     pub truncated: bool,
+    /// Hits whose start cluster is in use ($Bitmap) and were therefore not kept.
+    pub in_use: usize,
 }
 
 /// All runs of clusters whose $Bitmap bit is 0 (free).
@@ -779,6 +781,7 @@ pub fn carve_runs(
     unit: u64,
     runs: &[(u64, u64)],
     max_size: u64,
+    bitmap: Option<&[u8]>,
     cancel: &AtomicBool,
     progress: &dyn Fn(CarveProgress),
 ) -> Result<CarveResult, String> {
@@ -804,6 +807,7 @@ pub fn carve_runs(
             scanned_bytes: 0,
             total_found: 0,
             truncated: false,
+            in_use: 0,
         });
     }
     let threads = std::thread::available_parallelism()
@@ -815,6 +819,7 @@ pub fn carve_runs(
     let next_idx = AtomicUsize::new(0);
     let done_bytes = AtomicU64::new(0);
     let found_count = AtomicUsize::new(0);
+    let in_use_count = AtomicUsize::new(0);
     let recorded_count = AtomicUsize::new(0);
     let finished = AtomicUsize::new(0);
 
@@ -921,6 +926,15 @@ pub fn carve_runs(
                                     };
                                     if let Some((kid, ext, start, size)) = valid {
                                         found_count.fetch_add(1, Ordering::Relaxed);
+                                        if let Some(bm) = bitmap {
+                                            if crate::ntfs::bitmap_bit(bm, start / unit) {
+                                                // The cluster belongs to an
+                                                // existing file: counted only.
+                                                in_use_count
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                                continue;
+                                            }
+                                        }
                                         let slot = recorded_count.fetch_add(1, Ordering::Relaxed);
                                         if slot < MAX_CARVE_HITS {
                                             let before = local_hits.len();
@@ -979,8 +993,9 @@ pub fn carve_runs(
         }
     }
     dedup.truncate(MAX_CARVE_HITS);
-    let total_found = found_count.load(Ordering::Relaxed).max(dedup.len());
-    let truncated = total_found > dedup.len();
+    let in_use = in_use_count.load(Ordering::Relaxed);
+    let total_found = found_count.load(Ordering::Relaxed).max(dedup.len() + in_use);
+    let truncated = total_found > dedup.len() + in_use;
     progress(CarveProgress {
         done: total_bytes,
         total: total_bytes,
@@ -991,6 +1006,7 @@ pub fn carve_runs(
         scanned_bytes: total_bytes,
         total_found,
         truncated,
+        in_use,
     })
 }
 
@@ -1014,7 +1030,7 @@ pub fn carve_volume(
     } else {
         vec![(0, (fs.volume_size / unit).max(1))]
     };
-    carve_runs(&vol, unit, &runs, max_size, cancel, progress)
+    carve_runs(&vol, unit, &runs, max_size, None, cancel, progress)
 }
 
 pub fn recover_hits(

@@ -1286,7 +1286,7 @@ fn scan_raw(
     let runs = vec![(0u64, total_units)];
     let prefix = drive_prefix(&vol.path);
     let max_size = 512u64 * 1024 * 1024;
-    let hits = carve::carve_runs(vol, unit, &runs, max_size, cancel, &|cp| {
+    let hits = carve::carve_runs(vol, unit, &runs, max_size, None, cancel, &|cp| {
         progress(ScanProgress {
             stage: "StageFsWalk",
             done: cp.done,
@@ -1331,7 +1331,7 @@ fn scan_raw(
         volume_path: vol.path.clone(),
         raw_found: hits.total_found,
         raw_listed: hits.hits.len(),
-        raw_in_use: 0,
+        raw_in_use: hits.in_use,
         raw_truncated: hits.truncated,
         truncated: false,
     })
