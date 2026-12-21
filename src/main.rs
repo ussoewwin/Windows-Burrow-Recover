@@ -82,17 +82,10 @@ fn run_probe(args: &[String]) -> i32 {
                     big.name, big.full_path, big.size, big.runs.len(), big.clusters_free
                 ));
             }
-            let recover_cap: u64 = 512 * 1024 * 1024;
             if let Some(e) = sr
                 .entries
                 .iter()
-                .filter(|e| {
-                    !e.is_dir
-                        && !e.resident
-                        && !e.runs.is_empty()
-                        && e.size > 0
-                        && e.size <= recover_cap
-                })
+                .filter(|e| !e.is_dir && !e.resident && !e.runs.is_empty() && e.size > 0)
                 .max_by_key(|e| e.size)
             {
                 say(format!(
@@ -124,7 +117,7 @@ fn run_probe(args: &[String]) -> i32 {
                     Err(err) => say(format!("recover_fail err={}", err)),
                 }
             } else {
-                say("no nonresident deleted file <= 512 MiB found".to_string());
+                say("no nonresident deleted file found".to_string());
             }
             0
         }

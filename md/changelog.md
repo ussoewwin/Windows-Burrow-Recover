@@ -10,5 +10,5 @@
 - **Volume Shadow Copy sources**: `vssadmin list shadows` parsing, shadow copy volumes offered in the target selector.
 - **Six-language interface**: Japanese, English, Simplified Chinese, Traditional Chinese, French and Spanish tables with runtime switching from the Settings tab; `settings.txt` persistence next to the executable.
 - **Tests**: unit tests for runlist / fixup / i18n table coverage and end-to-end tests over a synthetic NTFS image (scan, recover, carve, carve recover, salvage).
-- **Real-volume probe (`--probe <volume> [out-file]`)**: elevated verification mode that prints the scan summary, the largest deleted entry, and recovers one deleted file (<= 512 MiB) to `%TEMP%\dr_probe_out` with its per-cluster data survival report.
+- **Real-volume probe (`--probe <volume> [out-file]`)**: elevated verification mode that prints the scan summary, the largest deleted entry, and recovers the largest deleted non-resident file (no size limit) to `%TEMP%\dr_probe_out` with its per-cluster data survival report.
 - See [Release Notes v1.0.0](https://github.com/ussoewwin/Windows-Data-Recover/releases/tag/v1.0.0) for details.

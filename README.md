@@ -96,7 +96,7 @@ Real-volume verification (elevated):
 DataRecover.exe --probe D: C:\Temp\probe.txt
 ```
 
-Prints `admin=`, `scan_ok` (MFT records, deleted entries), `largest` deleted entry, and recovers the largest deleted non-resident file up to 512 MiB to `%TEMP%\dr_probe_out` with its cluster classification (data / 0xFF / 0x00, survival rate).
+Prints `admin=`, `scan_ok` (MFT records, deleted entries), `largest` deleted entry, and recovers the largest deleted non-resident file (no size limit) to `%TEMP%\dr_probe_out` with its cluster classification (data / 0xFF / 0x00, survival rate).
 
 ---
 
