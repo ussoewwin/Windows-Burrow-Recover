@@ -1,6 +1,7 @@
 //! BurrowRecover UI — house style (Obsidian Charcoal + Emerald Teal, custom
 //! title bar, pill navigation, footer status, six-language interface).
 
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -14,16 +15,19 @@ use egui::{
     Rect, RichText, Sense, Stroke, Vec2,
 };
 
+use crate::bitlocker;
 use crate::carve::{self, CarveHit};
 use crate::i18n::{lang_index, t, tf, Arg, LANG_LABELS, LANG_NAMES};
 use crate::ntfs::BootInfo;
 use crate::filetypes;
 use crate::image;
 use crate::partition;
-use crate::preview;
+use crate::preview::{self, HexTemplate, PreviewSource};
+use crate::raid::{RaidConfig, RaidLevel};
 use crate::recover::{self, NameConflict, RecoverOptions, RecoverProgress, RecoverReport};
 use crate::salvage::{self, SalvageOptions, SalvageProgress};
 use crate::scan::{self, MftEntry, ScanOptions, ScanProgress, ScanResult};
+use crate::scn;
 use crate::settings;
 use crate::winutil::{self, DriveInfo, ShadowCopy};
 
@@ -84,6 +88,22 @@ enum SortKey {
     Record,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum TreeFilter {
+    All,
+    Deleted,
+    Existing,
+    Folder(String),
+    Ext(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HexSearchMode {
+    Hex,
+    Ascii,
+    Utf16Le,
+}
+
 enum Msg {
     ScanProg(ScanProgress),
     ScanDone(String, Result<ScanResult, String>),
@@ -99,10 +119,13 @@ enum Msg {
     PartProg(partition::PartitionProgress),
     PartDone(String, Result<partition::PartitionScan, String>),
     PreviewDone(Result<PreviewLoaded, String>),
+    PreviewPageDone(Result<preview::PreviewData, String>),
+    HexSearchDone(Result<Option<u64>, String>),
 }
 
 struct PreviewLoaded {
     title: String,
+    source: PreviewSource,
     pv: preview::PreviewData,
     decoded: Option<(usize, usize, Vec<u8>)>,
     image_err: Option<String>,
@@ -116,6 +139,8 @@ enum PreviewMode {
 
 struct PreviewState {
     title: String,
+    source: PreviewSource,
+    offset: u64,
     data: Vec<u8>,
     total_size: u64,
     truncated: bool,
@@ -124,6 +149,15 @@ struct PreviewState {
     image: Option<egui::TextureHandle>,
     image_err: Option<String>,
     image_dims: (usize, usize),
+    jump_offset: String,
+    jump_sector: String,
+    search_query: String,
+    search_mode: HexSearchMode,
+    search_hit: Option<u64>,
+    search_not_found: bool,
+    searching: bool,
+    template: HexTemplate,
+    template_fields: Vec<(String, String)>,
     open: bool,
 }
 
@@ -139,6 +173,7 @@ pub struct App {
     volume_path: String,
     scanned_volume_path: String,
     include_existing: bool,
+    include_ads: bool,
 
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -153,6 +188,7 @@ pub struct App {
     entries: Vec<MftEntry>,
     checked: Vec<bool>,
     filter: String,
+    tree_filter: TreeFilter,
     visible: Vec<usize>,
     sort_key: SortKey,
     sort_asc: bool,
@@ -160,6 +196,7 @@ pub struct App {
     total_records: u64,
     scanned_records: u64,
     boot: Option<BootInfo>,
+    last_scan_result: Option<ScanResult>,
     scan_error: Option<String>,
 
     // ---- recovery (shared by MFT and carve tabs)
@@ -167,6 +204,8 @@ pub struct App {
     preserve_tree: bool,
     recovering: bool,
     recover_cancel: Arc<AtomicBool>,
+    bad_files: Vec<(String, u64)>,
+    bad_files_open: bool,
 
     // ---- carving
     carving: bool,
@@ -194,6 +233,10 @@ pub struct App {
     rc_conflict: NameConflict,
     rc_skip_bad: bool,
     rc_bad_fill: u8,
+    rc_bad_retries: u32,
+    rc_restore_attrs: bool,
+    rc_restore_ads: bool,
+    disabled_types: HashSet<String>,
 
     // ---- preview / hex viewer
     preview: Option<PreviewState>,
@@ -204,10 +247,17 @@ pub struct App {
     // ---- custom file types
     custom_types_count: usize,
 
-    // ---- disk tools (image creation / partition scan)
+    // ---- disk tools (image creation / partition scan / RAID / BitLocker)
     imaging: bool,
     image_cancel: Arc<AtomicBool>,
     image_out: String,
+    img_resume: bool,
+    img_multipass: bool,
+    raid_level: RaidLevel,
+    raid_stripe_kb: u64,
+    raid_members: Vec<Option<String>>,
+    bitlocker_pw: String,
+    bitlocker_target: String,
     part_scanning: bool,
     part_cancel: Arc<AtomicBool>,
     part_hits: Vec<partition::PartitionHit>,
@@ -529,6 +579,10 @@ impl App {
             .get("IncludeExisting")
             .map(|s| s.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        let include_ads = cfg
+            .get("IncludeAds")
+            .map(|s| s.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
         let out_dir = cfg
             .get("OutDir")
             .cloned()
@@ -574,6 +628,29 @@ impl App {
             Some("FF") => 0xFFu8,
             _ => 0x00u8,
         };
+        let rc_bad_retries = cfg
+            .get("BadRetries")
+            .and_then(|s| s.parse::<u32>().ok())
+            .map(|v| v.clamp(1, 20))
+            .unwrap_or(3);
+        let rc_restore_attrs = cfg
+            .get("RestoreAttributes")
+            .map(|s| !s.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let rc_restore_ads = cfg
+            .get("RestoreAds")
+            .map(|s| !s.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let disabled_types: HashSet<String> = cfg
+            .get("DisabledTypes")
+            .map(|s| {
+                s.split(',')
+                    .map(|t| t.trim().to_ascii_lowercase())
+                    .filter(|t| !t.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        filetypes::set_disabled_types(disabled_types.clone());
         let image_out = cfg.get("ImageOut").cloned().unwrap_or_else(|| {
             let mut p = PathBuf::from(&out_dir);
             p.push("volume.img");
@@ -592,6 +669,7 @@ impl App {
             volume_path: volume_path.clone(),
             scanned_volume_path: volume_path,
             include_existing,
+            include_ads,
             tx,
             rx,
             status_text: String::new(),
@@ -602,6 +680,7 @@ impl App {
             entries: Vec::new(),
             checked: Vec::new(),
             filter: String::new(),
+            tree_filter: TreeFilter::All,
             visible: Vec::new(),
             sort_key: SortKey::Size,
             sort_asc: false,
@@ -609,11 +688,14 @@ impl App {
             total_records: 0,
             scanned_records: 0,
             boot: None,
+            last_scan_result: None,
             scan_error: None,
             out_dir,
             preserve_tree,
             recovering: false,
             recover_cancel: Arc::new(AtomicBool::new(false)),
+            bad_files: Vec::new(),
+            bad_files_open: false,
             carving: false,
             carve_cancel: Arc::new(AtomicBool::new(false)),
             carve_free_only,
@@ -635,6 +717,10 @@ impl App {
             rc_conflict,
             rc_skip_bad,
             rc_bad_fill,
+            rc_bad_retries,
+            rc_restore_attrs,
+            rc_restore_ads,
+            disabled_types,
             preview: None,
             preview_mode: PreviewMode::Hex,
             preview_loading: false,
@@ -643,6 +729,13 @@ impl App {
             imaging: false,
             image_cancel: Arc::new(AtomicBool::new(false)),
             image_out,
+            img_resume: false,
+            img_multipass: true,
+            raid_level: RaidLevel::Raid5LeftSym,
+            raid_stripe_kb: 64,
+            raid_members: Vec::new(),
+            bitlocker_pw: String::new(),
+            bitlocker_target: String::new(),
             part_scanning: false,
             part_cancel: Arc::new(AtomicBool::new(false)),
             part_hits: Vec::new(),
@@ -678,6 +771,8 @@ impl App {
     }
 
     fn save_settings(&self) {
+        let mut disabled_vec: Vec<&str> = self.disabled_types.iter().map(|s| s.as_str()).collect();
+        disabled_vec.sort_unstable();
         let lines = vec![
             format!("Language={}", LANG_NAMES[self.lang]),
             format!("OutDir={}", self.out_dir),
@@ -692,8 +787,13 @@ impl App {
             format!("NameConflict={}", self.rc_conflict.key()),
             format!("SkipBadFiles={}", self.rc_skip_bad),
             format!("BadFill={}", if self.rc_bad_fill == 0xFF { "FF" } else { "00" }),
+            format!("BadRetries={}", self.rc_bad_retries),
+            format!("RestoreAttributes={}", self.rc_restore_attrs),
+            format!("RestoreAds={}", self.rc_restore_ads),
+            format!("DisabledTypes={}", disabled_vec.join(",")),
             format!("ImageOut={}", self.image_out),
             format!("IncludeExisting={}", self.include_existing),
+            format!("IncludeAds={}", self.include_ads),
         ];
         settings::save(&lines);
     }
@@ -792,10 +892,86 @@ impl App {
         self.log(msg);
     }
 
+    fn entry_folder(e: &MftEntry) -> String {
+        let p = e.full_path.replace('/', "\\");
+        if let Some(pos) = p.rfind('\\') {
+            let dir = p[..pos].trim_matches('\\');
+            if dir.is_empty() {
+                "\\".to_string()
+            } else {
+                format!("\\{}", dir)
+            }
+        } else {
+            "\\".to_string()
+        }
+    }
+
+    fn entry_ext(e: &MftEntry) -> String {
+        if e.is_dir {
+            return String::new();
+        }
+        let name = if let Some((base, _)) = e.name.split_once(':') {
+            base
+        } else {
+            e.name.as_str()
+        };
+        match name.rsplit_once('.') {
+            Some((_, ext)) if !ext.is_empty() && ext.len() <= 10 => ext.to_ascii_lowercase(),
+            _ => "(no ext)".to_string(),
+        }
+    }
+
+    fn matches_tree(&self, e: &MftEntry) -> bool {
+        match &self.tree_filter {
+            TreeFilter::All => true,
+            TreeFilter::Deleted => e.deleted,
+            TreeFilter::Existing => !e.deleted,
+            TreeFilter::Folder(dir) => {
+                let d = Self::entry_folder(e);
+                d.eq_ignore_ascii_case(dir)
+                    || (dir != "\\"
+                        && d.len() > dir.len()
+                        && d[..dir.len()].eq_ignore_ascii_case(dir)
+                        && d.as_bytes().get(dir.len()) == Some(&b'\\'))
+            }
+            TreeFilter::Ext(ext) => !e.is_dir && Self::entry_ext(e) == *ext,
+        }
+    }
+
+    fn set_tree_check(&mut self, tf_sel: &TreeFilter, val: bool) {
+        if self.checked.len() != self.entries.len() {
+            self.checked = vec![false; self.entries.len()];
+        }
+        for (i, e) in self.entries.iter().enumerate() {
+            if e.is_dir {
+                continue;
+            }
+            let hit = match tf_sel {
+                TreeFilter::All => true,
+                TreeFilter::Deleted => e.deleted,
+                TreeFilter::Existing => !e.deleted,
+                TreeFilter::Folder(dir) => {
+                    let d = Self::entry_folder(e);
+                    d.eq_ignore_ascii_case(dir)
+                        || (dir != "\\"
+                            && d.len() > dir.len()
+                            && d[..dir.len()].eq_ignore_ascii_case(dir)
+                            && d.as_bytes().get(dir.len()) == Some(&b'\\'))
+                }
+                TreeFilter::Ext(ext) => Self::entry_ext(e) == *ext,
+            };
+            if hit {
+                self.checked[i] = val;
+            }
+        }
+    }
+
     fn rebuild_visible(&mut self) {
         let f = self.filter.trim().to_lowercase();
         let mut v: Vec<usize> = (0..self.entries.len())
-            .filter(|&i| filter_matches(&self.entries[i], &f))
+            .filter(|&i| {
+                self.matches_tree(&self.entries[i]) && filter_matches(&self.entries[i], &f)
+            })
             .collect();
         let key = self.sort_key;
         let asc = self.sort_asc;
@@ -837,6 +1013,7 @@ impl App {
         let opts = ScanOptions {
             check_bitmap: true,
             include_existing: self.include_existing,
+            include_ads: self.include_ads,
         };
         let cancel = self.scan_cancel.clone();
         let tx = self.tx.clone();
@@ -906,6 +1083,9 @@ impl App {
             conflict: self.rc_conflict,
             skip_bad: self.rc_skip_bad,
             bad_fill: self.rc_bad_fill,
+            bad_retries: self.rc_bad_retries,
+            restore_attributes: self.rc_restore_attrs,
+            restore_ads: self.rc_restore_ads,
         };
         let msg = tf(
             self.lang,
@@ -1002,6 +1182,9 @@ impl App {
             conflict: self.rc_conflict,
             skip_bad: self.rc_skip_bad,
             bad_fill: self.rc_bad_fill,
+            bad_retries: self.rc_bad_retries,
+            restore_attributes: self.rc_restore_attrs,
+            restore_ads: self.rc_restore_ads,
         };
         let msg = tf(
             self.lang,
@@ -1165,6 +1348,10 @@ impl App {
         if rep.skipped_bad > 0 {
             self.log(tf(lang, "LogRecoverSkippedBad", &[Arg::from(rep.skipped_bad)]));
         }
+        if !rep.bad_files.is_empty() {
+            self.bad_files = rep.bad_files.clone();
+            self.bad_files_open = true;
+        }
         let erased = rep
             .files
             .iter()
@@ -1204,13 +1391,24 @@ impl App {
             &[Arg::from(path.as_str()), Arg::from(out.as_str())],
         ));
         let out_path = PathBuf::from(&out);
-        let bad_fill = self.rc_bad_fill;
+        let map_path = if self.img_resume || self.img_multipass {
+            Some(PathBuf::from(format!("{}.smap", out)))
+        } else {
+            None
+        };
+        let opts = image::ImageOptions {
+            bad_fill: self.rc_bad_fill,
+            retries: self.rc_bad_retries,
+            resume: self.img_resume,
+            multipass: self.img_multipass,
+            map_path,
+        };
         thread::spawn(move || {
             let tx2 = tx.clone();
             let progress = move |p: image::ImageProgress| {
                 let _ = tx2.send(Msg::ImageProg(p));
             };
-            let res = image::create_image(&path, &out_path, None, bad_fill, &cancel, &progress)
+            let res = image::create_image_with_options(&path, &out_path, None, &opts, &cancel, &progress)
                 .map(|r| (out_path.to_string_lossy().to_string(), r));
             let _ = tx.send(Msg::ImageDone(res));
         });
@@ -1278,10 +1476,15 @@ impl App {
         self.preview_loading = true;
         self.status_text = t(self.lang, "PreviewLoading").to_string();
         let tx = self.tx.clone();
+        let source = PreviewSource::Entry {
+            volume_path: volume_path.clone(),
+            entry: e.clone(),
+        };
         thread::spawn(move || {
             let res = preview::load_preview_entry(&volume_path, &e, is_img).map(
                 |(pv, decoded, image_err)| PreviewLoaded {
                     title,
+                    source,
                     pv,
                     decoded,
                     image_err,
@@ -1289,6 +1492,170 @@ impl App {
             );
             let _ = tx.send(Msg::PreviewDone(res));
         });
+    }
+
+    fn spawn_raw_hex_viewer(&mut self, volume_path: String) {
+        if self.preview_loading || volume_path.trim().is_empty() {
+            return;
+        }
+        let title = volume_path.clone();
+        let source = PreviewSource::RawObject {
+            volume_path,
+            total_size: 0,
+        };
+        self.preview_loading = true;
+        self.status_text = t(self.lang, "PreviewLoading").to_string();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = preview::read_source_window(&source, 0, preview::PREVIEW_MAX).map(|pv| {
+                PreviewLoaded {
+                    title,
+                    source,
+                    pv,
+                    decoded: None,
+                    image_err: None,
+                }
+            });
+            let _ = tx.send(Msg::PreviewDone(res));
+        });
+    }
+
+    fn spawn_preview_page(&mut self, source: PreviewSource, offset: u64) {
+        if self.preview_loading {
+            return;
+        }
+        self.preview_loading = true;
+        self.status_text = t(self.lang, "PreviewLoading").to_string();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = preview::read_source_window(&source, offset, preview::PREVIEW_MAX);
+            let _ = tx.send(Msg::PreviewPageDone(res));
+        });
+    }
+
+    fn spawn_hex_search(&mut self, source: PreviewSource, from: u64, needle: Vec<u8>) {
+        if self.preview_loading || needle.is_empty() {
+            return;
+        }
+        if let Some(pv) = self.preview.as_mut() {
+            pv.searching = true;
+            pv.search_not_found = false;
+        }
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let max_scan = 256u64 * 1024 * 1024;
+            let res = preview::search_source(&source, from, &needle, max_scan);
+            let _ = tx.send(Msg::HexSearchDone(res));
+        });
+    }
+
+    fn save_scan_info(&mut self) {
+        if self.entries.is_empty() {
+            self.log(t(self.lang, "LogListEmpty"));
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("BurrowRecover Scan", &["scn"])
+            .set_file_name("scan.scn")
+            .save_file()
+        else {
+            return;
+        };
+        let sr = if let Some(ref last) = self.last_scan_result {
+            last.clone()
+        } else {
+            let Some(boot) = self.boot.clone() else {
+                self.log(t(self.lang, "LogListEmpty"));
+                return;
+            };
+            ScanResult {
+                boot,
+                entries: self.entries.clone(),
+                total_records: self.total_records,
+                scanned_records: self.scanned_records,
+                volume_path: self.scanned_volume_path.clone(),
+                raw_found: 0,
+                raw_listed: 0,
+                raw_in_use: 0,
+                raw_truncated: false,
+                raw_bad_chunks: 0,
+                truncated: false,
+            }
+        };
+        let count = sr.entries.len();
+        let req_path = if !self.scanned_volume_path.trim().is_empty() {
+            self.scanned_volume_path.clone()
+        } else {
+            self.volume_path.clone()
+        };
+        match scn::save_scan(&path, &req_path, &sr) {
+            Ok(()) => self.log(tf(
+                self.lang,
+                "LogScanSaved",
+                &[
+                    Arg::from(path.display().to_string()),
+                    Arg::from(count),
+                ],
+            )),
+            Err(e) => self.log(tf(self.lang, "LogScanLoadErr", &[Arg::from(e)])),
+        }
+    }
+
+    fn load_scan_info(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("BurrowRecover Scan", &["scn"])
+            .pick_file()
+        else {
+            return;
+        };
+        match scn::load_scan(&path) {
+            Ok((req_path, sr)) => {
+                let n = sr.entries.len();
+                self.scanned_volume_path = req_path.clone();
+                if !req_path.is_empty() {
+                    self.volume_path = req_path;
+                }
+                self.entries = sr.entries.clone();
+                self.checked = vec![false; self.entries.len()];
+                self.total_records = sr.total_records;
+                self.scanned_records = sr.scanned_records;
+                self.boot = Some(sr.boot.clone());
+                self.last_scan_result = Some(sr);
+                self.detail = None;
+                self.tree_filter = TreeFilter::All;
+                self.scan_error = None;
+                self.rebuild_visible();
+                self.log(tf(
+                    self.lang,
+                    "LogScanLoaded",
+                    &[Arg::from(path.display().to_string()), Arg::from(n)],
+                ));
+            }
+            Err(e) => self.log(tf(self.lang, "LogScanLoadErr", &[Arg::from(e)])),
+        }
+    }
+
+    fn save_bad_files_list(&mut self) {
+        if self.bad_files.is_empty() {
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Text", &["txt"])
+            .set_file_name("bad_sector_files.txt")
+            .save_file()
+        else {
+            return;
+        };
+        let mut text = String::from("# BurrowRecover files with bad sectors (bad_chunks\tname)\r\n");
+        for (name, cnt) in &self.bad_files {
+            text.push_str(&format!("{}\t{}\r\n", cnt, name));
+        }
+        let _ = std::fs::write(&path, text);
+        self.log(tf(
+            self.lang,
+            "LogListSaved",
+            &[Arg::from(self.bad_files.len())],
+        ));
     }
 
     /// Save a recovery list (record_no, size, path) for the checked entries,
@@ -1467,6 +1834,7 @@ impl App {
                 self.prog_frac = 0.0;
                 match res {
                     Ok(sr) => {
+                        self.last_scan_result = Some(sr.clone());
                         let ScanResult {
                             boot,
                             entries,
@@ -1523,6 +1891,7 @@ impl App {
                         self.scanned_records = scanned_records;
                         self.boot = Some(boot);
                         self.detail = None;
+                        self.tree_filter = TreeFilter::All;
                         self.scan_error = None;
                         self.rebuild_visible();
                     }
@@ -1793,8 +2162,15 @@ impl App {
                 self.status_text = t(lang, "FooterReady").to_string();
                 match res {
                     Ok(loaded) => {
+                        let tmpl_fields = preview::decode_template(
+                            HexTemplate::Auto,
+                            loaded.pv.offset,
+                            &loaded.pv.bytes,
+                        );
                         self.preview = Some(PreviewState {
                             title: loaded.title,
+                            source: loaded.source,
+                            offset: loaded.pv.offset,
                             data: loaded.pv.bytes,
                             total_size: loaded.pv.total_size,
                             truncated: loaded.pv.truncated,
@@ -1803,6 +2179,15 @@ impl App {
                             image: None,
                             image_err: loaded.image_err,
                             image_dims: loaded.decoded.as_ref().map(|(w, h, _)| (*w, *h)).unwrap_or((0, 0)),
+                            jump_offset: format!("{:#X}", loaded.pv.offset),
+                            jump_sector: format!("{}", loaded.pv.offset / 512),
+                            search_query: String::new(),
+                            search_mode: HexSearchMode::Ascii,
+                            search_hit: None,
+                            search_not_found: false,
+                            searching: false,
+                            template: HexTemplate::Auto,
+                            template_fields: tmpl_fields,
                             open: true,
                         });
                         if let Some((w, h, rgba)) = loaded.decoded {
@@ -1812,6 +2197,55 @@ impl App {
                     Err(err) => {
                         self.log(tf(lang, "LogPreviewFailed", &[Arg::from(err.as_str())]));
                     }
+                }
+            }
+            Msg::PreviewPageDone(res) => {
+                self.preview_loading = false;
+                self.status_text = t(lang, "FooterReady").to_string();
+                match res {
+                    Ok(pd) => {
+                        if let Some(pv) = self.preview.as_mut() {
+                            pv.offset = pd.offset;
+                            pv.jump_offset = format!("{:#X}", pd.offset);
+                            pv.jump_sector = format!("{}", pd.offset / 512);
+                            pv.total_size = pd.total_size.max(pv.total_size);
+                            pv.truncated = pd.truncated;
+                            pv.clusters = pd.clusters;
+                            pv.cluster_size = pd.cluster_size;
+                            pv.template_fields =
+                                preview::decode_template(pv.template, pd.offset, &pd.bytes);
+                            pv.data = pd.bytes;
+                        }
+                    }
+                    Err(err) => {
+                        self.log(tf(lang, "LogPreviewFailed", &[Arg::from(err.as_str())]));
+                    }
+                }
+            }
+            Msg::HexSearchDone(res) => {
+                let mut jump_req: Option<(PreviewSource, u64)> = None;
+                if let Some(pv) = self.preview.as_mut() {
+                    pv.searching = false;
+                    match res {
+                        Ok(Some(hit)) => {
+                            pv.search_hit = Some(hit);
+                            pv.search_not_found = false;
+                            let page_start = (hit / 16) * 16;
+                            if hit < pv.offset || hit >= pv.offset.saturating_add(pv.data.len() as u64) {
+                                jump_req = Some((pv.source.clone(), page_start));
+                            }
+                        }
+                        Ok(None) => {
+                            pv.search_hit = None;
+                            pv.search_not_found = true;
+                        }
+                        Err(err) => {
+                            self.log(tf(lang, "LogPreviewFailed", &[Arg::from(err.as_str())]));
+                        }
+                    }
+                }
+                if let Some((src, off)) = jump_req {
+                    self.spawn_preview_page(src, off);
                 }
             }
         }
@@ -2138,6 +2572,12 @@ impl App {
             {
                 self.save_settings();
             }
+            if ui
+                .checkbox(&mut self.include_ads, t(lang, "IncludeAds"))
+                .changed()
+            {
+                self.save_settings();
+            }
             ui.separator();
             ui.label(RichText::new(t(lang, "Filter")).color(C_TEXT2));
             let resp = ui.add(
@@ -2178,6 +2618,18 @@ impl App {
             }
             if ui.button(t(lang, "ListLoad")).clicked() {
                 self.load_recovery_list();
+            }
+            if ui
+                .add_enabled(!self.entries.is_empty(), egui::Button::new(t(lang, "ScanSave")))
+                .clicked()
+            {
+                self.save_scan_info();
+            }
+            if ui
+                .add_enabled(idle, egui::Button::new(t(lang, "ScanLoad")))
+                .clicked()
+            {
+                self.load_scan_info();
             }
             ui.separator();
             let selected = self.count_checked_entries();
@@ -2236,19 +2688,38 @@ impl App {
         ui.add_space(2.0);
 
         let show_detail = self.detail.map(|i| i < self.entries.len()).unwrap_or(false);
-        if show_detail {
-            let avail_w = ui.available_width();
-            let avail_h = ui.available_height();
-            let detail_w = 330.0_f32.min((avail_w * 0.40).max(250.0));
-            let table_w = (avail_w - detail_w - 10.0).max(300.0);
-            ui.horizontal_top(|ui| {
+        let avail_w = ui.available_width();
+        let avail_h = ui.available_height();
+        let tree_w = if self.entries.is_empty() {
+            0.0
+        } else {
+            210.0_f32.min((avail_w * 0.22).max(165.0))
+        };
+        let detail_w = if show_detail {
+            320.0_f32.min((avail_w * 0.34).max(240.0))
+        } else {
+            0.0
+        };
+        let gap = if tree_w > 0.0 { 8.0 } else { 0.0 } + if detail_w > 0.0 { 8.0 } else { 0.0 };
+        let table_w = (avail_w - tree_w - detail_w - gap).max(260.0);
+        ui.horizontal_top(|ui| {
+            if tree_w > 0.0 {
                 ui.allocate_ui_with_layout(
-                    egui::vec2(table_w, avail_h),
+                    egui::vec2(tree_w, avail_h),
                     Layout::top_down(egui::Align::LEFT),
                     |ui| {
-                        self.mft_table(ui);
+                        self.ui_tree_pane(ui, avail_h);
                     },
                 );
+            }
+            ui.allocate_ui_with_layout(
+                egui::vec2(table_w, avail_h),
+                Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    self.mft_table(ui);
+                },
+            );
+            if show_detail {
                 ui.allocate_ui_with_layout(
                     egui::vec2(detail_w, avail_h),
                     Layout::top_down(egui::Align::LEFT),
@@ -2261,9 +2732,113 @@ impl App {
                             });
                     },
                 );
-            });
-        } else {
-            self.mft_table(ui);
+            }
+        });
+    }
+
+    fn ui_tree_pane(&mut self, ui: &mut egui::Ui, max_h: f32) {
+        let lang = self.lang;
+        let total_cnt = self.entries.len();
+        let del_cnt = self.entries.iter().filter(|e| e.deleted).count();
+        let exist_cnt = total_cnt.saturating_sub(del_cnt);
+        let mut folders: BTreeMap<String, usize> = BTreeMap::new();
+        let mut exts: BTreeMap<String, usize> = BTreeMap::new();
+        for e in &self.entries {
+            let dir = Self::entry_folder(e);
+            *folders.entry(dir).or_insert(0) += 1;
+            if !e.is_dir {
+                let ext = Self::entry_ext(e);
+                *exts.entry(ext).or_insert(0) += 1;
+            }
+        }
+        let mut new_filter: Option<TreeFilter> = None;
+        let mut check_req: Option<(TreeFilter, bool)> = None;
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_max_height((max_h - 8.0).max(80.0));
+            egui::ScrollArea::vertical()
+                .id_salt("tree_pane_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if ui
+                        .selectable_label(
+                            self.tree_filter == TreeFilter::All,
+                            format!("{} ({})", t(lang, "TreeAll"), total_cnt),
+                        )
+                        .clicked()
+                    {
+                        new_filter = Some(TreeFilter::All);
+                    }
+                    if ui
+                        .selectable_label(
+                            self.tree_filter == TreeFilter::Deleted,
+                            format!("{} ({})", t(lang, "TreeDeleted"), del_cnt),
+                        )
+                        .clicked()
+                    {
+                        new_filter = Some(TreeFilter::Deleted);
+                    }
+                    if ui
+                        .selectable_label(
+                            self.tree_filter == TreeFilter::Existing,
+                            format!("{} ({})", t(lang, "TreeExisting"), exist_cnt),
+                        )
+                        .clicked()
+                    {
+                        new_filter = Some(TreeFilter::Existing);
+                    }
+                    ui.separator();
+                    egui::CollapsingHeader::new(format!("{} ({})", t(lang, "TreeFolders"), folders.len()))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            for (dir, cnt) in folders.iter().take(400) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    let tf_f = TreeFilter::Folder(dir.clone());
+                                    if ui.small_button("✓").on_hover_text(t(lang, "TreeCheckFolder")).clicked() {
+                                        check_req = Some((tf_f.clone(), true));
+                                    }
+                                    if ui.small_button("✗").on_hover_text(t(lang, "TreeUncheckFolder")).clicked() {
+                                        check_req = Some((tf_f.clone(), false));
+                                    }
+                                    let label = format!("{} ({})", clip_str(dir, 18), cnt);
+                                    if ui
+                                        .selectable_label(self.tree_filter == tf_f, label)
+                                        .on_hover_text(dir.as_str())
+                                        .clicked()
+                                    {
+                                        new_filter = Some(tf_f);
+                                    }
+                                });
+                            }
+                        });
+                    egui::CollapsingHeader::new(format!("{} ({})", t(lang, "TreeExtra"), exts.len()))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            for (ext, cnt) in exts.iter().take(200) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    let tf_e = TreeFilter::Ext(ext.clone());
+                                    if ui.small_button("✓").on_hover_text(t(lang, "TreeCheckFolder")).clicked() {
+                                        check_req = Some((tf_e.clone(), true));
+                                    }
+                                    if ui.small_button("✗").on_hover_text(t(lang, "TreeUncheckFolder")).clicked() {
+                                        check_req = Some((tf_e.clone(), false));
+                                    }
+                                    let label = format!(".{} ({})", ext, cnt);
+                                    if ui.selectable_label(self.tree_filter == tf_e, label).clicked() {
+                                        new_filter = Some(tf_e);
+                                    }
+                                });
+                            }
+                        });
+                });
+        });
+        if let Some((f, val)) = check_req {
+            self.set_tree_check(&f, val);
+        }
+        if let Some(f) = new_filter {
+            self.tree_filter = f;
+            self.rebuild_visible();
         }
     }
 
@@ -2485,6 +3060,12 @@ impl App {
                 };
                 row(ui, t(lang, "DetailName"), e.name.clone());
                 row(ui, t(lang, "DetailPath"), e.full_path.clone());
+                if !e.stream_name.is_empty() {
+                    row(ui, t(lang, "DetailStream"), e.stream_name.clone());
+                }
+                if !e.symlink_target.is_empty() {
+                    row(ui, t(lang, "DetailSymlink"), e.symlink_target.clone());
+                }
                 row(
                     ui,
                     t(lang, "DetailKind"),
@@ -2894,6 +3475,8 @@ impl App {
                         data_encrypted: false,
                         deleted: true,
                         compression_unit: 0,
+                        stream_name: String::new(),
+                        symlink_target: String::new(),
                         clusters_free: None,
                         byte_start: Some(h.start),
                         byte_len: h.size,
@@ -2935,6 +3518,18 @@ impl App {
                 }
             });
             ui.horizontal(|ui| {
+                ui.checkbox(&mut self.img_resume, t(lang, "ImgResume"));
+                ui.checkbox(&mut self.img_multipass, t(lang, "ImgMultipass"));
+                if !self.image_out.trim().is_empty() && (self.img_resume || self.img_multipass) {
+                    let smap = format!("{}.smap", self.image_out.trim());
+                    ui.label(
+                        RichText::new(tf(lang, "ImgMapInfo", &[Arg::from(smap.as_str())]))
+                            .color(C_TEXT3)
+                            .size(10.5),
+                    );
+                }
+            });
+            ui.horizontal(|ui| {
                 if ui
                     .add_enabled(
                         idle,
@@ -2956,6 +3551,14 @@ impl App {
                     self.volume_path = self.image_out.trim().to_string();
                     self.include_existing = true;
                 }
+                if !self.volume_path.trim().is_empty()
+                    && ui
+                        .add_enabled(!self.preview_loading, egui::Button::new(t(lang, "OpenHexViewer")))
+                        .clicked()
+                {
+                    let vp = self.volume_path.clone();
+                    self.spawn_raw_hex_viewer(vp);
+                }
             });
             if self.imaging && !self.prog_text.is_empty() {
                 ui.horizontal(|ui| {
@@ -2968,6 +3571,116 @@ impl App {
                 });
             }
         });
+        ui.add_space(6.0);
+        egui::CollapsingHeader::new(t(lang, "RaidTitle"))
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(t(lang, "RaidLevel")).color(C_TEXT2));
+                    egui::ComboBox::from_id_salt("raid_level_combo")
+                        .selected_text(self.raid_level.label())
+                        .show_ui(ui, |ui| {
+                            for lv in [
+                                RaidLevel::Jbod,
+                                RaidLevel::Raid0,
+                                RaidLevel::Raid1,
+                                RaidLevel::Raid5LeftSym,
+                                RaidLevel::Raid5LeftAsync,
+                                RaidLevel::Raid5RightSym,
+                                RaidLevel::Raid5RightAsync,
+                                RaidLevel::Raid10,
+                            ] {
+                                ui.selectable_value(&mut self.raid_level, lv, lv.label());
+                            }
+                        });
+                    ui.label(RichText::new(t(lang, "RaidStripeKB")).color(C_TEXT2));
+                    ui.add(egui::DragValue::new(&mut self.raid_stripe_kb).range(4..=4096));
+                });
+                ui.horizontal(|ui| {
+                    if ui.button(t(lang, "RaidAddMember")).clicked() {
+                        if let Some(f) = rfd::FileDialog::new().pick_file() {
+                            self.raid_members.push(Some(f.to_string_lossy().to_string()));
+                        }
+                    }
+                    if ui.button(t(lang, "RaidAddMissing")).clicked() {
+                        self.raid_members.push(None);
+                    }
+                    if ui.button(t(lang, "RaidClearMembers")).clicked() {
+                        self.raid_members.clear();
+                    }
+                    if !self.raid_members.is_empty()
+                        && ui
+                            .add_enabled(idle, egui::Button::new(t(lang, "RaidBuildUse")))
+                            .clicked()
+                    {
+                        let cfg = RaidConfig {
+                            level: self.raid_level,
+                            stripe_size: self.raid_stripe_kb.max(1) * 1024,
+                            members: self.raid_members.clone(),
+                        };
+                        let uri = cfg.to_uri();
+                        self.volume_path = uri.clone();
+                        self.include_existing = true;
+                        self.log(tf(lang, "LogPartTarget", &[Arg::from(uri.as_str())]));
+                    }
+                });
+                for (i, m) in self.raid_members.iter().enumerate() {
+                    let lbl = match m {
+                        Some(p) => p.as_str(),
+                        None => "MISSING",
+                    };
+                    ui.label(
+                        RichText::new(format!("{} #{}: {}", t(lang, "RaidMembers"), i, lbl))
+                            .monospace()
+                            .size(11.0)
+                            .color(C_TEXT2),
+                    );
+                }
+            });
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new(t(lang, "BitLockerTitle"))
+            .default_open(false)
+            .show(ui, |ui| {
+                if self.bitlocker_target.is_empty() && !self.volume_path.is_empty() {
+                    self.bitlocker_target = self.volume_path.clone();
+                }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(t(lang, "BitLockerVolume")).color(C_TEXT2));
+                    ui.add(egui::TextEdit::singleline(&mut self.bitlocker_target).desired_width(280.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(t(lang, "BitLockerPw")).color(C_TEXT2));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.bitlocker_pw)
+                            .desired_width(360.0)
+                            .hint_text("123456-123456-123456-123456-123456-123456-123456-123456"),
+                    );
+                    if ui
+                        .add_enabled(idle, egui::Button::new(t(lang, "BitLockerUnlockUse")))
+                        .clicked()
+                    {
+                        match bitlocker::parse_recovery_password(&self.bitlocker_pw) {
+                            Ok(_) => {
+                                let digits: String = self
+                                    .bitlocker_pw
+                                    .chars()
+                                    .filter(|c| c.is_ascii_digit())
+                                    .collect();
+                                let tgt = if self.bitlocker_target.trim().is_empty() {
+                                    self.volume_path.trim().to_string()
+                                } else {
+                                    self.bitlocker_target.trim().to_string()
+                                };
+                                let uri = format!("bitlocker://{}?key={}", tgt, digits);
+                                self.volume_path = uri.clone();
+                                self.include_existing = true;
+                                self.log(tf(lang, "LogPartTarget", &[Arg::from(uri.as_str())]));
+                            }
+                            Err(e) => self.log(e),
+                        }
+                    }
+                });
+            });
         ui.add_space(6.0);
         ui.group(|ui| {
             ui.set_width(ui.available_width());
@@ -3070,24 +3783,118 @@ impl App {
     fn ui_preview_window(&mut self, ctx: &egui::Context) {
         let lang = self.lang;
         let mut set_mode: Option<PreviewMode> = None;
+        let mut page_req: Option<(PreviewSource, u64)> = None;
+        let mut search_req: Option<(PreviewSource, u64, Vec<u8>)> = None;
+        let mut tmpl_changed = false;
         let mut open;
-        if let Some(pv) = self.preview.as_ref() {
+        if let Some(pv) = self.preview.as_mut() {
             open = pv.open;
+            let source_clone = pv.source.clone();
+            let cur_off = pv.offset;
+            let total_sz = pv.total_size;
             egui::Window::new(t(lang, "PreviewTitle"))
                 .open(&mut open)
-                .default_size([980.0, 640.0])
+                .default_size([1060.0, 680.0])
                 .show(ctx, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(clip_str(&pv.title, 70)).strong().color(C_TEXT));
                         ui.label(
                             RichText::new(format!(
-                                "{} ({} B)",
-                                fmt_size(pv.total_size),
-                                pv.total_size
+                                "@ {:#X} / {} ({} B)",
+                                cur_off,
+                                fmt_size(total_sz),
+                                total_sz
                             ))
                             .color(C_TEXT2),
                         );
                     });
+                    // Paging & offset jump bar
+                    ui.horizontal_wrapped(|ui| {
+                        let step = preview::PREVIEW_MAX as u64;
+                        if ui
+                            .add_enabled(cur_off > 0, egui::Button::new(t(lang, "HexPrev")))
+                            .clicked()
+                        {
+                            page_req = Some((source_clone.clone(), cur_off.saturating_sub(step)));
+                        }
+                        if ui
+                            .add_enabled(
+                                total_sz == 0 || cur_off.saturating_add(step) < total_sz,
+                                egui::Button::new(t(lang, "HexNext")),
+                            )
+                            .clicked()
+                        {
+                            page_req = Some((source_clone.clone(), cur_off.saturating_add(step)));
+                        }
+                        ui.separator();
+                        ui.label(RichText::new(t(lang, "HexOffset")).color(C_TEXT2));
+                        ui.add(egui::TextEdit::singleline(&mut pv.jump_offset).desired_width(110.0));
+                        if ui.button(t(lang, "HexGo")).clicked() {
+                            if let Some(o) = parse_u64_hex_or_dec(&pv.jump_offset) {
+                                page_req = Some((source_clone.clone(), o));
+                            }
+                        }
+                        ui.label(RichText::new(t(lang, "HexSector")).color(C_TEXT2));
+                        ui.add(egui::TextEdit::singleline(&mut pv.jump_sector).desired_width(90.0));
+                        if ui.button(t(lang, "HexGo")).clicked() {
+                            if let Some(sec) = parse_u64_hex_or_dec(&pv.jump_sector) {
+                                page_req = Some((source_clone.clone(), sec.saturating_mul(512)));
+                            }
+                        }
+                    });
+                    // Search & template bar
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(t(lang, "HexSearch")).color(C_TEXT2));
+                        ui.add(egui::TextEdit::singleline(&mut pv.search_query).desired_width(180.0));
+                        let mode_lbl = match pv.search_mode {
+                            HexSearchMode::Hex => "Hex",
+                            HexSearchMode::Ascii => "ASCII",
+                            HexSearchMode::Utf16Le => "UTF-16LE",
+                        };
+                        egui::ComboBox::from_id_salt("hex_search_mode")
+                            .width(90.0)
+                            .selected_text(mode_lbl)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut pv.search_mode, HexSearchMode::Ascii, "ASCII");
+                                ui.selectable_value(&mut pv.search_mode, HexSearchMode::Utf16Le, "UTF-16LE");
+                                ui.selectable_value(&mut pv.search_mode, HexSearchMode::Hex, "Hex");
+                            });
+                        if ui
+                            .add_enabled(!pv.searching, egui::Button::new(t(lang, "HexFindNext")))
+                            .clicked()
+                        {
+                            if let Some(needle) = build_search_needle(&pv.search_query, pv.search_mode) {
+                                let from = pv
+                                    .search_hit
+                                    .map(|h| h.saturating_add(1))
+                                    .unwrap_or(cur_off);
+                                search_req = Some((source_clone.clone(), from, needle));
+                            }
+                        }
+                        if pv.search_not_found {
+                            ui.label(RichText::new(t(lang, "HexNotFound")).color(C_AMBER));
+                        } else if let Some(h) = pv.search_hit {
+                            ui.label(RichText::new(format!("{:#X}", h)).color(C_GREEN).monospace());
+                        }
+                        ui.separator();
+                        ui.label(RichText::new(t(lang, "HexTemplate")).color(C_TEXT2));
+                        let old_t = pv.template;
+                        egui::ComboBox::from_id_salt("hex_template_combo")
+                            .width(120.0)
+                            .selected_text(pv.template.label())
+                            .show_ui(ui, |ui| {
+                                for tm in HexTemplate::ALL {
+                                    ui.selectable_value(&mut pv.template, tm, tm.label());
+                                }
+                            });
+                        if pv.template != old_t {
+                            tmpl_changed = true;
+                        }
+                    });
+                    if tmpl_changed {
+                        pv.template_fields =
+                            preview::decode_template(pv.template, pv.offset, &pv.data);
+                    }
                     ui.horizontal_wrapped(|ui| {
                         let (d, ff, z) = pv.clusters;
                         ui.label(
@@ -3125,56 +3932,119 @@ impl App {
                             set_mode = Some(PreviewMode::Text);
                         }
                     });
-                    if let Some(img) = &pv.image {
-                        ui.separator();
-                        let (w, h) = pv.image_dims;
-                        let s = (600.0 / w.max(1) as f32).min(1.0);
-                        ui.add(egui::Image::new(egui::load::SizedTexture::new(
-                            img.id(),
-                            egui::vec2(w as f32 * s, h as f32 * s),
-                        )));
-                    } else if let Some(err) = &pv.image_err {
-                        ui.label(RichText::new(err.as_str()).color(C_AMBER));
+                    if cur_off == 0 {
+                        if let Some(img) = &pv.image {
+                            ui.separator();
+                            let (w, h) = pv.image_dims;
+                            let s = (600.0 / w.max(1) as f32).min(1.0);
+                            ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                                img.id(),
+                                egui::vec2(w as f32 * s, h as f32 * s),
+                            )));
+                        } else if let Some(err) = &pv.image_err {
+                            ui.label(RichText::new(err.as_str()).color(C_AMBER));
+                        }
                     }
                     ui.separator();
-                    match self.preview_mode {
-                        PreviewMode::Hex => {
-                            let rows = (pv.data.len() + 15) / 16;
-                            egui::ScrollArea::vertical()
-                                .id_salt("preview_hex_scroll")
-                                .auto_shrink([false, false])
-                                .max_height(ui.available_height().max(120.0))
-                                .show_rows(ui, 16.0, rows, |ui, range| {
-                                    for r in range {
-                                        let start = r * 16;
-                                        let end = (start + 16).min(pv.data.len());
-                                        let (off, hex, asc) =
-                                            preview::hex_row(start as u64, &pv.data[start..end]);
-                                        ui.label(
-                                            RichText::new(format!("{}  {} |{}|", off, hex, asc))
-                                                .monospace()
-                                                .size(12.0)
-                                                .color(C_TEXT),
-                                        );
-                                    }
-                                });
+                    let has_tmpl = !pv.template_fields.is_empty();
+                    let avail_w = ui.available_width();
+                    let avail_h = ui.available_height().max(120.0);
+                    let tmpl_w = if has_tmpl { 260.0_f32.min(avail_w * 0.30) } else { 0.0 };
+                    let main_w = (avail_w - tmpl_w - if has_tmpl { 8.0 } else { 0.0 }).max(260.0);
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(main_w, avail_h),
+                            Layout::top_down(egui::Align::LEFT),
+                            |ui| match self.preview_mode {
+                                PreviewMode::Hex => {
+                                    let rows = (pv.data.len() + 15) / 16;
+                                    let hit_row = pv.search_hit.and_then(|h| {
+                                        if h >= pv.offset
+                                            && h < pv.offset.saturating_add(pv.data.len() as u64)
+                                        {
+                                            Some(((h - pv.offset) / 16) as usize)
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("preview_hex_scroll")
+                                        .auto_shrink([false, false])
+                                        .max_height(avail_h)
+                                        .show_rows(ui, 16.0, rows, |ui, range| {
+                                            for r in range {
+                                                let start = r * 16;
+                                                let end = (start + 16).min(pv.data.len());
+                                                let (off, hex, asc) = preview::hex_row(
+                                                    pv.offset + start as u64,
+                                                    &pv.data[start..end],
+                                                );
+                                                let col = if hit_row == Some(r) {
+                                                    C_GREEN
+                                                } else {
+                                                    C_TEXT
+                                                };
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{}  {} |{}|",
+                                                        off, hex, asc
+                                                    ))
+                                                    .monospace()
+                                                    .size(12.0)
+                                                    .color(col),
+                                                );
+                                            }
+                                        });
+                                }
+                                PreviewMode::Text => {
+                                    let text = String::from_utf8_lossy(&pv.data).into_owned();
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("preview_text_scroll")
+                                        .auto_shrink([false, false])
+                                        .max_height(avail_h)
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(text)
+                                                    .monospace()
+                                                    .size(12.0)
+                                                    .color(C_TEXT),
+                                            );
+                                        });
+                                }
+                            },
+                        );
+                        if has_tmpl {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(tmpl_w, avail_h),
+                                Layout::top_down(egui::Align::LEFT),
+                                |ui| {
+                                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("hex_tmpl_scroll")
+                                            .auto_shrink([false, false])
+                                            .max_height((avail_h - 8.0).max(80.0))
+                                            .show(ui, |ui| {
+                                                for (k, v) in &pv.template_fields {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new(k.as_str())
+                                                                .color(C_TEXT2)
+                                                                .size(11.0),
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(v.as_str())
+                                                                .monospace()
+                                                                .size(11.0)
+                                                                .color(C_CYAN),
+                                                        );
+                                                    });
+                                                }
+                                            });
+                                    });
+                                },
+                            );
                         }
-                        PreviewMode::Text => {
-                            let text = String::from_utf8_lossy(&pv.data).into_owned();
-                            egui::ScrollArea::vertical()
-                                .id_salt("preview_text_scroll")
-                                .auto_shrink([false, false])
-                                .max_height(ui.available_height().max(120.0))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(text)
-                                            .monospace()
-                                            .size(12.0)
-                                            .color(C_TEXT),
-                                    );
-                                });
-                        }
-                    }
+                    });
                 });
         } else {
             return;
@@ -3182,11 +4052,83 @@ impl App {
         if let Some(m) = set_mode {
             self.preview_mode = m;
         }
+        if let Some((src, off)) = page_req {
+            self.spawn_preview_page(src, off);
+        }
+        if let Some((src, from, needle)) = search_req {
+            self.spawn_hex_search(src, from, needle);
+        }
         if let Some(pv) = self.preview.as_mut() {
             pv.open = open;
         }
         if !open {
             self.preview = None;
+        }
+    }
+
+    fn ui_bad_files_window(&mut self, ctx: &egui::Context) {
+        if !self.bad_files_open || self.bad_files.is_empty() {
+            return;
+        }
+        let lang = self.lang;
+        let mut open = self.bad_files_open;
+        let mut mark_req = false;
+        let mut save_req = false;
+        egui::Window::new(t(lang, "BadFilesTitle"))
+            .open(&mut open)
+            .default_size([560.0, 360.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(tf(
+                        lang,
+                        "BadFilesCount",
+                        &[Arg::from(self.bad_files.len())],
+                    ))
+                    .color(C_AMBER),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button(t(lang, "BadFilesMark")).clicked() {
+                        mark_req = true;
+                    }
+                    if ui.button(t(lang, "BadFilesSave")).clicked() {
+                        save_req = true;
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("bad_files_scroll")
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                        for (name, cnt) in &self.bad_files {
+                            ui.label(
+                                RichText::new(format!("[{}] {}", cnt, name))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(C_TEXT),
+                            );
+                        }
+                    });
+            });
+        self.bad_files_open = open;
+        if mark_req {
+            let names: HashSet<String> = self
+                .bad_files
+                .iter()
+                .map(|(n, _)| n.to_lowercase())
+                .collect();
+            if self.checked.len() != self.entries.len() {
+                self.checked = vec![false; self.entries.len()];
+            }
+            for (i, e) in self.entries.iter().enumerate() {
+                if names.contains(&e.name.to_lowercase())
+                    || names.contains(&e.full_path.to_lowercase())
+                {
+                    self.checked[i] = true;
+                }
+            }
+        }
+        if save_req {
+            self.save_bad_files_list();
         }
     }
 
@@ -3304,7 +4246,71 @@ impl App {
                         self.rc_bad_fill = 0xFF;
                         changed = true;
                     }
+                    ui.separator();
+                    ui.label(RichText::new(t(lang, "SetBadRetries")).color(C_TEXT2));
+                    if ui
+                        .add(egui::DragValue::new(&mut self.rc_bad_retries).range(1..=20))
+                        .changed()
+                    {
+                        changed = true;
+                    }
                 });
+                if ui
+                    .checkbox(&mut self.rc_restore_attrs, t(lang, "SetRestoreAttrs"))
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .checkbox(&mut self.rc_restore_ads, t(lang, "SetRestoreAds"))
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+            ui.add_space(8.0);
+            ui.group(|ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(t(lang, "SetBuiltinTypes")).strong().color(C_TEXT));
+                    if ui.small_button(t(lang, "SetTypesEnableAll")).clicked() {
+                        self.disabled_types.clear();
+                        filetypes::set_disabled_types(self.disabled_types.clone());
+                        changed = true;
+                    }
+                    if ui.small_button(t(lang, "SetTypesDisableAll")).clicked() {
+                        self.disabled_types = carve::BUILTIN_TYPE_IDS
+                            .iter()
+                            .map(|s| (*s).to_string())
+                            .collect();
+                        filetypes::set_disabled_types(self.disabled_types.clone());
+                        changed = true;
+                    }
+                });
+                let mut types_changed = false;
+                egui::Grid::new("builtin_types_grid")
+                    .num_columns(6)
+                    .spacing([12.0, 4.0])
+                    .show(ui, |ui| {
+                        for (i, id) in carve::BUILTIN_TYPE_IDS.iter().enumerate() {
+                            let mut enabled = !self.disabled_types.contains(*id);
+                            if ui.checkbox(&mut enabled, *id).changed() {
+                                if enabled {
+                                    self.disabled_types.remove(*id);
+                                } else {
+                                    self.disabled_types.insert((*id).to_string());
+                                }
+                                types_changed = true;
+                            }
+                            if (i + 1) % 6 == 0 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+                if types_changed {
+                    filetypes::set_disabled_types(self.disabled_types.clone());
+                    changed = true;
+                }
             });
             ui.add_space(8.0);
             ui.group(|ui| {
@@ -3462,5 +4468,33 @@ impl eframe::App for App {
         );
         self.ui_log_area(&mut log_ui);
         self.ui_preview_window(&ctx);
+        self.ui_bad_files_window(&ctx);
+    }
+}
+
+fn parse_u64_hex_or_dec(s: &str) -> Option<u64> {
+    let t = s.trim();
+    if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u64::from_str_radix(h, 16).ok()
+    } else {
+        t.parse::<u64>().ok()
+    }
+}
+
+fn build_search_needle(query: &str, mode: HexSearchMode) -> Option<Vec<u8>> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    match mode {
+        HexSearchMode::Hex => filetypes::parse_hex(q).ok(),
+        HexSearchMode::Ascii => Some(q.as_bytes().to_vec()),
+        HexSearchMode::Utf16Le => {
+            let mut out = Vec::with_capacity(q.len() * 2);
+            for u in q.encode_utf16() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            Some(out)
+        }
     }
 }

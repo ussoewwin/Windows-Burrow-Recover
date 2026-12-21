@@ -621,6 +621,7 @@ fn ext4_extents_and_slack_dirent_and_existing() {
         &ScanOptions {
             check_bitmap: true,
             include_existing: true,
+            include_ads: false,
         },
         &cancel,
         &|_| {},

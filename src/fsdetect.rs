@@ -18,6 +18,8 @@ pub enum FsKind {
     Hfs,
     Apfs,
     Ufs,
+    Xfs,
+    BitLocker,
 }
 
 #[derive(Clone, Debug)]
@@ -66,7 +68,7 @@ fn ok_volume(kind: FsKind, name: &'static str, unit_size: u64, volume_size: u64,
 }
 
 pub fn detect(vol: &Volume) -> Result<FsDetect, String> {
-    let mut buf = vec![0u8; 16384];
+    let mut buf = vec![0u8; 70_000];
     let n = vol
         .read_at(0, &mut buf)
         .map_err(|e| crate::i18n::trf("ErrBootRead", &[crate::i18n::Arg::from(e.to_string())]))?;
@@ -168,6 +170,36 @@ pub fn detect(vol: &Volume) -> Result<FsDetect, String> {
         let unit = if bs >= 512 && bs.is_power_of_two() { bs } else { 4096 };
         let vol_size = if count > 0 { count.saturating_mul(unit) } else { fallback };
         return Ok(ok_volume(FsKind::Apfs, "APFS", unit, vol_size, 512, None, fallback));
+    }
+
+    // ---- BitLocker
+    if b.len() >= 512 && &b[3..11] == b"-FVE-FS-" {
+        return Ok(ok_volume(FsKind::BitLocker, "BitLocker", 4096, fallback, 512, None, fallback));
+    }
+
+    // ---- XFS superblock at offset 0
+    if b.len() >= 512 && &b[0..4] == b"XFSB" {
+        let bs = be32(b, 4).unwrap_or(0) as u64;
+        let dblocks = u64::from_be_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+        if (512..=65536).contains(&bs) && bs.is_power_of_two() && dblocks > 0 {
+            return Ok(ok_volume(
+                FsKind::Xfs,
+                "XFS",
+                bs,
+                dblocks.saturating_mul(bs),
+                512,
+                None,
+                fallback,
+            ));
+        }
+    }
+
+    // ---- UFS2 superblock at 65536 (magic at offset 1372)
+    if b.len() >= 65536 + 1376 {
+        let m = le32(b, 65536 + 1372).unwrap_or(0);
+        if m == 0x1954_0119 || m.swap_bytes() == 0x1954_0119 {
+            return Ok(ok_volume(FsKind::Ufs, "UFS2", 4096, fallback, 512, None, fallback));
+        }
     }
 
     // ---- UFS superblock at 8192 (magic at offset 1372)

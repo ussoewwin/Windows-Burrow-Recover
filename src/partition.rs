@@ -212,6 +212,30 @@ fn check_candidates(buf: &[u8], abs_start: u64, hits: &mut Vec<PartitionHit>, to
             }
         }
     }
+
+    // XFS: magic "XFSB" at offset 0 of the AG 0 superblock.
+    for p in memchr_iter(b'X', buf) {
+        if p + 16 <= n && &buf[p..p + 4] == b"XFSB" && (abs_start + p as u64) % 512 == 0 {
+            let bs = be32(buf, p + 4) as u64;
+            let dblocks = u64::from_be_bytes([
+                buf[p + 8], buf[p + 9], buf[p + 10], buf[p + 11],
+                buf[p + 12], buf[p + 13], buf[p + 14], buf[p + 15],
+            ]);
+            if (512..=65536).contains(&bs) && bs.is_power_of_two() && dblocks > 0 {
+                consider(abs_start + p as u64, p, "XFS", dblocks.saturating_mul(bs), format!("block {} B", bs));
+            }
+        }
+    }
+
+    // BitLocker: "-FVE-FS-" at boot sector offset 3.
+    for p in memchr_iter(b'-', buf) {
+        if p >= 3 && p + 8 <= n && &buf[p..p + 8] == b"-FVE-FS-" {
+            let rel = p - 3;
+            if (abs_start + rel as u64) % 512 == 0 && rel + 512 <= n && buf[rel + 510] == 0x55 && buf[rel + 511] == 0xAA {
+                consider(abs_start + rel as u64, rel, "BitLocker", 0, "encrypted".to_string());
+            }
+        }
+    }
 }
 
 fn fixup_hits(hits: &mut Vec<PartitionHit>) {

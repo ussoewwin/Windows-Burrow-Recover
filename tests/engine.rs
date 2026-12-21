@@ -554,6 +554,7 @@ fn synthetic_ntfs_scan_recover_carve() {
         &ScanOptions {
             check_bitmap: true,
             include_existing: false,
+            include_ads: false,
         },
         &cancel,
         &|_| {},
@@ -1167,9 +1168,10 @@ fn custom_filetype_carving() {
     set_custom_types(vec![CustomType {
         id: "myf".to_string(),
         ext: "myf".to_string(),
-        sig: b"MYFMT".to_vec(),
+        sig: b"MYFMT".iter().map(|&b| Some(b)).collect(),
         sig_offset: 0,
-        end: b"END!".to_vec(),
+        end: b"END!".iter().map(|&b| Some(b)).collect(),
+        max_size: 0,
         description: String::new(),
     }]);
     let r2 = carve::carve_runs(
@@ -1366,6 +1368,7 @@ fn include_existing_lists_live_ntfs_and_preserves_timestamps() {
         &ScanOptions {
             check_bitmap: true,
             include_existing: true,
+            include_ads: false,
         },
         &cancel,
         &|_| {},
@@ -1690,6 +1693,8 @@ fn preview_decodes_image_larger_than_64k() {
         data_encrypted: false,
         deleted: true,
         compression_unit: 0,
+        stream_name: String::new(),
+        symlink_target: String::new(),
         clusters_free: Some(true),
         byte_start: Some(off as u64),
         byte_len: bmp.len() as u64,
@@ -1762,6 +1767,8 @@ fn lznt1_compressed_ntfs_recovery_roundtrip() {
         data_encrypted: false,
         deleted: true,
         compression_unit: 4,
+        stream_name: String::new(),
+        symlink_target: String::new(),
         clusters_free: Some(true),
         byte_start: None,
         byte_len: 0,

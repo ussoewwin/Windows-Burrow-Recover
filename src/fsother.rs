@@ -145,6 +145,8 @@ fn mk_entry(
         data_encrypted: false,
         deleted,
         compression_unit: 0,
+        stream_name: String::new(),
+        symlink_target: String::new(),
         clusters_free: None,
         byte_start: None,
         byte_len: 0,
@@ -1609,6 +1611,8 @@ fn scan_raw(
             data_encrypted: false,
             deleted: true,
             compression_unit: 0,
+            stream_name: String::new(),
+            symlink_target: String::new(),
             clusters_free: None,
             byte_start: Some(h.start),
             byte_len: h.size,
@@ -1699,9 +1703,21 @@ pub fn scan_other(
             sr.raw_bad_chunks = st.bad_chunks;
             Ok(sr)
         }
-        FsKind::Hfs | FsKind::Apfs | FsKind::Ufs | FsKind::Refs => {
+        FsKind::Xfs => crate::fsadv::scan_xfs(vol, fs, include_existing, cancel, progress),
+        FsKind::Hfs => match crate::fsadv::scan_hfs_plus(vol, fs, include_existing, cancel, progress) {
+            Ok(sr) => Ok(sr),
+            Err(ref e) if e == "FALLBACK_RAW" => scan_raw(vol, fs, cancel, progress),
+            Err(e) => Err(e),
+        },
+        FsKind::Ufs => match crate::fsadv::scan_ufs(vol, fs, include_existing, cancel, progress) {
+            Ok(sr) => Ok(sr),
+            Err(ref e) if e == "FALLBACK_RAW" => scan_raw(vol, fs, cancel, progress),
+            Err(e) => Err(e),
+        },
+        FsKind::Apfs | FsKind::Refs => {
             scan_raw(vol, fs, cancel, progress)
         }
+        FsKind::BitLocker => Err(crate::i18n::tr("ErrBitLockerLocked").to_string()),
         FsKind::Ntfs => Err(crate::i18n::tr("ErrNtfsWrongEngine").to_string()),
     }
 }

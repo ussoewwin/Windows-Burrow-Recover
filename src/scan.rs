@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ntfs::{
     self, apply_fixups, iter_attributes, parse_attribute_list, parse_file_name,
-    parse_record_header, parse_runlist, parse_standard_info, AttrRef, BootInfo, DataRun,
-    FileNameAttr, StandardInfo, ATTR_ATTRIBUTE_LIST, ATTR_DATA, ATTR_FILE_NAME,
-    ATTR_STANDARD_INFORMATION,
+    parse_record_header, parse_reparse_point, parse_runlist, parse_standard_info, AttrRef,
+    BootInfo, DataRun, FileNameAttr, StandardInfo, ATTR_ATTRIBUTE_LIST, ATTR_DATA,
+    ATTR_FILE_NAME, ATTR_REPARSE_POINT, ATTR_STANDARD_INFORMATION,
 };
 use crate::volume::{drive_prefix, Volume};
 
@@ -45,6 +45,10 @@ pub struct MftEntry {
     pub deleted: bool,
     /// NTFS compression unit shift (typically 4 -> 16 clusters).
     pub compression_unit: u8,
+    /// Non-empty for NTFS Alternate Data Streams (e.g. `Zone.Identifier`).
+    pub stream_name: String,
+    /// Target path if this entry is a symlink / junction (`$REPARSE_POINT`).
+    pub symlink_target: String,
     /// From $Bitmap: Some(true) = every cluster of the file is currently free,
     /// Some(false) = at least one cluster is allocated again (reused), None = unknown.
     pub clusters_free: Option<bool>,
@@ -57,6 +61,7 @@ pub struct MftEntry {
 pub struct ScanOptions {
     pub check_bitmap: bool,
     pub include_existing: bool,
+    pub include_ads: bool,
 }
 
 impl Default for ScanOptions {
@@ -64,6 +69,7 @@ impl Default for ScanOptions {
         ScanOptions {
             check_bitmap: true,
             include_existing: false,
+            include_ads: false,
         }
     }
 }
@@ -76,6 +82,7 @@ pub struct ScanProgress {
     pub found: usize,
 }
 
+#[derive(Clone, Debug)]
 pub struct ScanResult {
     pub boot: BootInfo,
     pub entries: Vec<MftEntry>,
@@ -123,6 +130,7 @@ struct DataSegment {
 struct ParsedRecord {
     dir: Option<DirNode>,
     entry: Option<MftEntry>,
+    extra: Vec<MftEntry>,
     /// (base record number, $DATA segment) when this is an extension record.
     ext: Vec<(u64, DataSegment)>,
 }
@@ -417,6 +425,7 @@ fn process_record(
     record_no: u64,
     sector_size: usize,
     include_existing: bool,
+    include_ads: bool,
 ) -> Option<ParsedRecord> {
     let rec = apply_fixups(rec_raw, sector_size);
     let hdr = parse_record_header(&rec)?;
@@ -442,6 +451,7 @@ fn process_record(
         return Some(ParsedRecord {
             dir: None,
             entry: None,
+            extra: Vec::new(),
             ext,
         });
     }
@@ -449,6 +459,8 @@ fn process_record(
     let mut std_info: Option<StandardInfo> = None;
     let mut chosen: Option<FileNameAttr> = None;
     let mut data_attr: Option<&AttrRef> = None;
+    let mut ads_attrs: Vec<&AttrRef> = Vec::new();
+    let mut symlink_target = String::new();
     for a in &attrs {
         match a.attr_type {
             ATTR_STANDARD_INFORMATION if a.resident => {
@@ -466,6 +478,16 @@ fn process_record(
             ATTR_DATA if a.name.is_empty() => {
                 if data_attr.is_none() {
                     data_attr = Some(a);
+                }
+            }
+            ATTR_DATA if include_ads && !a.name.is_empty() => {
+                ads_attrs.push(a);
+            }
+            ATTR_REPARSE_POINT if a.resident => {
+                if symlink_target.is_empty() {
+                    if let Some(t) = parse_reparse_point(a.value) {
+                        symlink_target = t;
+                    }
                 }
             }
             _ => {}
@@ -488,7 +510,67 @@ fn process_record(
         .as_ref()
         .map(|s| if s.accessed != 0 { s.accessed } else { fname.accessed })
         .unwrap_or(fname.accessed);
+    let file_flags = std_info
+        .as_ref()
+        .map(|s| if s.flags != 0 { s.flags } else { fname.flags })
+        .unwrap_or(fname.flags);
     let deleted = !hdr.in_use;
+
+    let mut extra: Vec<MftEntry> = Vec::new();
+    if include_ads && (!hdr.in_use || (include_existing && record_no >= 16)) {
+        for aa in ads_attrs {
+            let (ares, adata, aruns, asize, aalloc, acomp, aenc) = if aa.resident {
+                (
+                    true,
+                    aa.value.to_vec(),
+                    Vec::new(),
+                    aa.value.len() as u64,
+                    aa.value.len() as u64,
+                    aa.flags & 0x0001 != 0,
+                    aa.flags & 0x4000 != 0,
+                )
+            } else {
+                (
+                    false,
+                    Vec::new(),
+                    parse_runlist(aa.runlist),
+                    aa.real_size,
+                    aa.allocated_size,
+                    aa.flags & 0x0001 != 0,
+                    aa.flags & 0x4000 != 0,
+                )
+            };
+            extra.push(MftEntry {
+                record_no,
+                seq: hdr.seq,
+                is_dir: false,
+                name: format!("{}:{}", fname.name, aa.name),
+                namespace: fname.namespace,
+                parent_record: fname.parent_record,
+                parent_seq: fname.parent_seq,
+                full_path: String::new(),
+                size: asize,
+                allocated: aalloc,
+                created,
+                modified,
+                accessed,
+                file_flags,
+                resident: ares,
+                resident_data: adata,
+                runs: aruns,
+                start_vcn: aa.start_vcn,
+                data_compressed: acomp,
+                data_encrypted: aenc,
+                deleted,
+                compression_unit: aa.compression_unit,
+                stream_name: aa.name.clone(),
+                symlink_target: String::new(),
+                clusters_free: None,
+                byte_start: None,
+                byte_len: 0,
+            });
+        }
+    }
 
     if hdr.is_dir {
         let dir = DirNode {
@@ -499,6 +581,7 @@ fn process_record(
             return Some(ParsedRecord {
                 dir: Some(dir),
                 entry: None,
+                extra,
                 ext: Vec::new(),
             });
         }
@@ -516,7 +599,7 @@ fn process_record(
             created,
             modified,
             accessed,
-            file_flags: fname.flags,
+            file_flags,
             resident: false,
             resident_data: Vec::new(),
             runs: Vec::new(),
@@ -525,6 +608,8 @@ fn process_record(
             data_encrypted: false,
             deleted,
             compression_unit: 0,
+            stream_name: String::new(),
+            symlink_target,
             clusters_free: None,
             byte_start: None,
             byte_len: 0,
@@ -532,6 +617,7 @@ fn process_record(
         return Some(ParsedRecord {
             dir: Some(dir),
             entry: Some(entry),
+            extra,
             ext: Vec::new(),
         });
     }
@@ -578,7 +664,7 @@ fn process_record(
         created,
         modified,
         accessed,
-        file_flags: fname.flags,
+        file_flags,
         resident,
         resident_data,
         runs,
@@ -587,6 +673,8 @@ fn process_record(
         data_encrypted: encrypted,
         deleted,
         compression_unit,
+        stream_name: String::new(),
+        symlink_target,
         clusters_free: None,
         byte_start: None,
         byte_len: 0,
@@ -594,6 +682,7 @@ fn process_record(
     Some(ParsedRecord {
         dir: None,
         entry: Some(entry),
+        extra,
         ext: Vec::new(),
     })
 }
@@ -704,6 +793,7 @@ pub fn scan_volume(
                             next_record_no,
                             boot.bytes_per_sector as usize,
                             opts.include_existing,
+                            opts.include_ads,
                         ) {
                             if let Some(d) = parsed.dir {
                                 dirs.insert(next_record_no, d);
@@ -711,6 +801,7 @@ pub fn scan_volume(
                             if let Some(e) = parsed.entry {
                                 entries.push(e);
                             }
+                            entries.extend(parsed.extra);
                             for (base, seg) in parsed.ext {
                                 ext_data.entry(base).or_default().push(seg);
                             }
@@ -900,6 +991,8 @@ pub fn append_full_volume_raw(
             data_encrypted: false,
             deleted: true,
             compression_unit: 0,
+            stream_name: String::new(),
+            symlink_target: String::new(),
             clusters_free: state,
             byte_start: Some(h.start),
             byte_len: h.size,

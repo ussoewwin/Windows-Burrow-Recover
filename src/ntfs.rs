@@ -3,7 +3,9 @@
 pub const ATTR_STANDARD_INFORMATION: u32 = 0x10;
 pub const ATTR_ATTRIBUTE_LIST: u32 = 0x20;
 pub const ATTR_FILE_NAME: u32 = 0x30;
+pub const ATTR_SECURITY_DESCRIPTOR: u32 = 0x50;
 pub const ATTR_DATA: u32 = 0x80;
+pub const ATTR_REPARSE_POINT: u32 = 0xC0;
 pub const ATTR_END: u32 = 0xFFFF_FFFF;
 
 #[derive(Clone, Debug)]
@@ -518,6 +520,45 @@ pub fn decompress_lznt1(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Stri
         out.resize(expected_len, 0);
     }
     Ok(out)
+}
+
+/// Decode an NTFS `$REPARSE_POINT` attribute (`IO_REPARSE_TAG_SYMLINK` or
+/// `IO_REPARSE_TAG_MOUNT_POINT`) into its target path string.
+pub fn parse_reparse_point(data: &[u8]) -> Option<String> {
+    if data.len() < 16 {
+        return None;
+    }
+    let tag = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    let (sub_off, sub_len, print_off, print_len, base) = match tag {
+        // IO_REPARSE_TAG_SYMLINK: header 20 bytes
+        0xA000_000C if data.len() >= 20 => (
+            u16::from_le_bytes([data[8], data[9]]) as usize,
+            u16::from_le_bytes([data[10], data[11]]) as usize,
+            u16::from_le_bytes([data[12], data[13]]) as usize,
+            u16::from_le_bytes([data[14], data[15]]) as usize,
+            20usize,
+        ),
+        // IO_REPARSE_TAG_MOUNT_POINT (junction): header 16 bytes
+        0xA000_0003 => (
+            u16::from_le_bytes([data[8], data[9]]) as usize,
+            u16::from_le_bytes([data[10], data[11]]) as usize,
+            u16::from_le_bytes([data[12], data[13]]) as usize,
+            u16::from_le_bytes([data[14], data[15]]) as usize,
+            16usize,
+        ),
+        _ => return None,
+    };
+    let (off, len) = if print_len > 0 {
+        (base + print_off, print_len)
+    } else if sub_len > 0 {
+        (base + sub_off, sub_len)
+    } else {
+        return None;
+    };
+    if off.saturating_add(len) > data.len() {
+        return None;
+    }
+    Some(decode_utf16(&data[off..off + len]))
 }
 
 pub fn bitmap_bit(bitmap: &[u8], cluster: u64) -> bool {

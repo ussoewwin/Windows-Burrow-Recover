@@ -34,8 +34,15 @@ struct AltReader {
     align: u64,
 }
 
+enum VolumeBackend {
+    File(File),
+    Vdisk(crate::vdisk::VirtualDisk),
+    Raid(Box<crate::raid::RaidVolume>),
+    BitLocker(Box<crate::bitlocker::BitLockerVolume>),
+}
+
 pub struct Volume {
-    file: File,
+    backend: VolumeBackend,
     pub path: String,
     pub raw: bool,
     pub align: u64,
@@ -168,12 +175,66 @@ fn count_data_clusters(buf: &[u8], cs: usize) -> usize {
 
 impl Volume {
     pub fn open(input: &str) -> Result<Volume, String> {
-        let (main_part, base, limit) = split_range_syntax(input.trim());
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Err(crate::i18n::tr("ErrVolPathEmpty").to_string());
+        }
+        // Handle virtual RAID and BitLocker URI schemes first.
+        if trimmed.starts_with("raid://") {
+            let (main_part, base, limit) = split_range_syntax_uri(trimmed);
+            let rv = crate::raid::RaidVolume::open(main_part)?;
+            let avail = rv.size().saturating_sub(base);
+            let size = if limit > 0 { avail.min(limit) } else { avail };
+            return Ok(Volume {
+                backend: VolumeBackend::Raid(Box::new(rv)),
+                path: main_part.to_string(),
+                raw: false,
+                align: 512,
+                size,
+                base,
+                limit,
+                alt: Vec::new(),
+            });
+        }
+        if trimmed.starts_with("bitlocker://") {
+            let (main_part, base, limit) = split_range_syntax_uri(trimmed);
+            let bv = crate::bitlocker::BitLockerVolume::open(main_part)?;
+            let avail = bv.size().saturating_sub(base);
+            let size = if limit > 0 { avail.min(limit) } else { avail };
+            return Ok(Volume {
+                backend: VolumeBackend::BitLocker(Box::new(bv)),
+                path: main_part.to_string(),
+                raw: false,
+                align: 512,
+                size,
+                base,
+                limit,
+                alt: Vec::new(),
+            });
+        }
+
+        let (main_part, base, limit) = split_range_syntax(trimmed);
         let path = normalize_volume_path(main_part);
         if path.is_empty() {
             return Err(crate::i18n::tr("ErrVolPathEmpty").to_string());
         }
         let raw = path.starts_with(r"\\.\") || path.starts_with(r"\\?\");
+        if !raw {
+            if let Some(vd) = crate::vdisk::VirtualDisk::try_open(std::path::Path::new(&path))? {
+                let avail = vd.size().saturating_sub(base);
+                let size = if limit > 0 { avail.min(limit) } else { avail };
+                return Ok(Volume {
+                    backend: VolumeBackend::Vdisk(vd),
+                    path,
+                    raw: false,
+                    align: 512,
+                    size,
+                    base,
+                    limit,
+                    alt: Vec::new(),
+                });
+            }
+        }
         let file = File::open(&path).map_err(|e| {
             if raw {
                 crate::i18n::trf(
@@ -198,7 +259,7 @@ impl Volume {
             size = if size > 0 { size.min(limit) } else { limit };
         }
         Ok(Volume {
-            file,
+            backend: VolumeBackend::File(file),
             path,
             raw,
             align: 512,
@@ -212,28 +273,35 @@ impl Volume {
     /// Total length of the underlying object: the whole device for raw
     /// volumes (IOCTL_DISK_GET_LENGTH_INFO), the file length for image files.
     pub fn total_length(&self) -> Option<u64> {
-        let raw_len = if self.raw {
-            let mut info: i64 = 0;
-            let mut returned: u32 = 0;
-            let ok = unsafe {
-                DeviceIoControl(
-                    self.file.as_raw_handle() as _,
-                    0x0007_405C,
-                    std::ptr::null(),
-                    0,
-                    &mut info as *mut i64 as *mut core::ffi::c_void,
-                    8,
-                    &mut returned,
-                    std::ptr::null_mut(),
-                )
-            };
-            if ok != 0 && info > 0 {
-                Some(info as u64)
-            } else {
-                None
+        let raw_len = match &self.backend {
+            VolumeBackend::File(file) => {
+                if self.raw {
+                    let mut info: i64 = 0;
+                    let mut returned: u32 = 0;
+                    let ok = unsafe {
+                        DeviceIoControl(
+                            file.as_raw_handle() as _,
+                            0x0007_405C,
+                            std::ptr::null(),
+                            0,
+                            &mut info as *mut i64 as *mut core::ffi::c_void,
+                            8,
+                            &mut returned,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if ok != 0 && info > 0 {
+                        Some(info as u64)
+                    } else {
+                        None
+                    }
+                } else {
+                    file.metadata().ok().map(|m| m.len())
+                }
             }
-        } else {
-            self.file.metadata().ok().map(|m| m.len())
+            VolumeBackend::Vdisk(vd) => Some(vd.size()),
+            VolumeBackend::Raid(rv) => Some(rv.size()),
+            VolumeBackend::BitLocker(bv) => Some(bv.size()),
         };
         if self.limit > 0 {
             Some(
@@ -254,6 +322,10 @@ impl Volume {
         if !self.raw || !self.alt.is_empty() {
             return;
         }
+        let file = match &self.backend {
+            VolumeBackend::File(f) => f,
+            _ => return,
+        };
         let align = self.align.max(512);
         // 1) Direct (unbuffered) handle on the same volume device.
         if let Ok(f) = OpenOptions::new()
@@ -269,7 +341,7 @@ impl Volume {
             });
         }
         // 2) Physical drive at the volume's disk extent offset.
-        if let Some((disk, start)) = volume_disk_extent(&self.file) {
+        if let Some((disk, start)) = volume_disk_extent(file) {
             let p = format!(r"\\.\PhysicalDrive{}", disk);
             if let Ok(pf) = OpenOptions::new().read(true).open(&p) {
                 let align_phys = if start % 4096 == 0 { 4096 } else { align };
@@ -337,31 +409,68 @@ impl Volume {
         if buf.is_empty() {
             return Ok(0);
         }
-        if !self.raw {
-            let max_n = if self.size > 0 {
-                if offset >= self.size {
-                    return Ok(0);
+        match &self.backend {
+            VolumeBackend::File(file) => {
+                if !self.raw {
+                    let max_n = if self.size > 0 {
+                        if offset >= self.size {
+                            return Ok(0);
+                        }
+                        (self.size - offset).min(buf.len() as u64) as usize
+                    } else {
+                        buf.len()
+                    };
+                    let buf = &mut buf[..max_n];
+                    let mut total = 0usize;
+                    while total < buf.len() {
+                        match file.seek_read(
+                            &mut buf[total..],
+                            self.base.saturating_add(offset).saturating_add(total as u64),
+                        ) {
+                            Ok(0) => break,
+                            Ok(n) => total += n,
+                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    return Ok(total);
                 }
-                (self.size - offset).min(buf.len() as u64) as usize
-            } else {
-                buf.len()
-            };
-            let buf = &mut buf[..max_n];
-            let mut total = 0usize;
-            while total < buf.len() {
-                match self.file.seek_read(
-                    &mut buf[total..],
-                    self.base.saturating_add(offset).saturating_add(total as u64),
-                ) {
-                    Ok(0) => break,
-                    Ok(n) => total += n,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e),
-                }
+                read_aligned_raw(file, self.base, self.align, self.size, offset, buf)
             }
-            return Ok(total);
+            VolumeBackend::Vdisk(vd) => {
+                let max_n = if self.size > 0 {
+                    if offset >= self.size {
+                        return Ok(0);
+                    }
+                    (self.size - offset).min(buf.len() as u64) as usize
+                } else {
+                    buf.len()
+                };
+                vd.read_at(self.base.saturating_add(offset), &mut buf[..max_n])
+            }
+            VolumeBackend::Raid(rv) => {
+                let max_n = if self.size > 0 {
+                    if offset >= self.size {
+                        return Ok(0);
+                    }
+                    (self.size - offset).min(buf.len() as u64) as usize
+                } else {
+                    buf.len()
+                };
+                rv.read_at(self.base.saturating_add(offset), &mut buf[..max_n])
+            }
+            VolumeBackend::BitLocker(bv) => {
+                let max_n = if self.size > 0 {
+                    if offset >= self.size {
+                        return Ok(0);
+                    }
+                    (self.size - offset).min(buf.len() as u64) as usize
+                } else {
+                    buf.len()
+                };
+                bv.read_at(self.base.saturating_add(offset), &mut buf[..max_n])
+            }
         }
-        read_aligned_raw(&self.file, self.base, self.align, self.size, offset, buf)
     }
 
     /// Re-read `buf` through every alternate path and keep the result with the
@@ -441,6 +550,24 @@ fn parse_u64_auto(s: &str) -> Option<u64> {
 /// Split the optional `@offset+size` range suffix of a volume path.
 /// `D:@0x100000+0x40000000` -> ("D:", 0x100000, 0x40000000). Malformed
 /// suffixes are left in the path.
+/// Range suffix parser for URI schemes (`raid://...`, `bitlocker://...`):
+/// only inspects `@offset+size` appearing after the query string.
+fn split_range_syntax_uri(input: &str) -> (&str, u64, u64) {
+    let min_pos = input.rfind('?').unwrap_or(0);
+    if let Some(rel) = input[min_pos..].rfind('@') {
+        let at = min_pos + rel;
+        let suffix = &input[at + 1..];
+        if let Some((o, l)) = suffix.split_once('+') {
+            if let (Some(off), Some(len)) = (parse_u64_auto(o), parse_u64_auto(l)) {
+                return (&input[..at], off, len);
+            }
+        } else if let Some(off) = parse_u64_auto(suffix) {
+            return (&input[..at], off, 0);
+        }
+    }
+    (input, 0, 0)
+}
+
 pub fn split_range_syntax(input: &str) -> (&str, u64, u64) {
     if let Some(at) = input.rfind('@') {
         let suffix = &input[at + 1..];

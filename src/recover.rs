@@ -12,15 +12,31 @@
 
 use std::fs::File;
 use std::io::Write;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows_sys::Win32::Foundation::FILETIME;
-use windows_sys::Win32::Storage::FileSystem::SetFileTime;
+use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, SetFileTime};
 
 use crate::ntfs::{decompress_lznt1, DataRun};
 use crate::scan::{MftEntry, CANCELLED};
+
+fn set_file_attributes(dest: &Path, flags: u32) {
+    let attrs = flags & 0x0000_0027; // READONLY(1) | HIDDEN(2) | SYSTEM(4) | ARCHIVE(0x20)
+    if attrs == 0 {
+        return;
+    }
+    let wide: Vec<u16> = dest
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let _ = SetFileAttributesW(wide.as_ptr(), attrs);
+    }
+}
 
 /// Apply original NTFS/FAT/Ext timestamps (100 ns ticks since 1601) to a recovered file.
 fn set_file_timestamps(file: &File, created: u64, modified: u64, accessed: u64) {
@@ -90,6 +106,12 @@ pub struct RecoverOptions {
     pub skip_bad: bool,
     /// Fill byte written for unreadable chunks (0x00 or 0xFF).
     pub bad_fill: u8,
+    /// Retry attempts per unreadable chunk.
+    pub bad_retries: u32,
+    /// Re-apply original NTFS/FAT file attributes (ReadOnly/Hidden/System/Archive).
+    pub restore_attributes: bool,
+    /// Attempt to restore NTFS Alternate Data Streams (`file:stream`).
+    pub restore_ads: bool,
 }
 
 impl Default for RecoverOptions {
@@ -98,6 +120,9 @@ impl Default for RecoverOptions {
             conflict: NameConflict::Rename,
             skip_bad: false,
             bad_fill: 0,
+            bad_retries: 3,
+            restore_attributes: true,
+            restore_ads: true,
         }
     }
 }
@@ -140,6 +165,8 @@ pub struct RecoverReport {
     pub skipped: usize,
     /// Files skipped because unreadable chunks were found (`skip_bad`).
     pub skipped_bad: usize,
+    /// Files that encountered unreadable chunks (name, bad_chunk_count).
+    pub bad_files: Vec<(String, u64)>,
 }
 
 pub fn classify_cluster(blk: &[u8]) -> u8 {
@@ -524,13 +551,43 @@ pub fn recover_entries(
                 continue;
             }
         }
-        let dest = match resolve_dest(&dest_dir, &base_name, e.modified, e.size, opts.conflict) {
-            Some(d) => d,
-            None => {
-                report.skipped += 1;
-                continue;
+        let dest = if !e.stream_name.is_empty() && opts.restore_ads {
+            let base_raw = e
+                .name
+                .split_once(':')
+                .map(|(a, _)| a)
+                .unwrap_or(e.name.as_str());
+            let base_clean = sanitize_name(base_raw);
+            let stream_clean = sanitize_name(&e.stream_name);
+            let base_path = dest_dir.join(&base_clean);
+            if !base_path.exists() {
+                let _ = File::create(&base_path);
+            }
+            let ads_path = PathBuf::from(format!("{}:{}", base_path.display(), stream_clean));
+            // Verify ADS creation works on destination FS; fall back to `base__stream`.
+            match File::create(&ads_path) {
+                Ok(_) => ads_path,
+                Err(_) => {
+                    let fb_name = sanitize_name(&format!("{}__{}", base_clean, stream_clean));
+                    match resolve_dest(&dest_dir, &fb_name, e.modified, e.size, opts.conflict) {
+                        Some(d) => d,
+                        None => {
+                            report.skipped += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        } else {
+            match resolve_dest(&dest_dir, &base_name, e.modified, e.size, opts.conflict) {
+                Some(d) => d,
+                None => {
+                    report.skipped += 1;
+                    continue;
+                }
             }
         };
+        let retries = opts.bad_retries.max(1);
 
         if e.resident {
             let n = (e.size as usize).min(e.resident_data.len());
@@ -547,6 +604,9 @@ pub fn recover_entries(
             })();
             match res {
                 Ok(()) => {
+                    if opts.restore_attributes && e.stream_name.is_empty() {
+                        set_file_attributes(&dest, e.file_flags);
+                    }
                     report.files.push(RecoveredFile {
                         name: base_name,
                         path: dest.to_string_lossy().to_string(),
@@ -584,6 +644,9 @@ pub fn recover_entries(
             );
             match res {
                 Ok(rf) => {
+                    if rf.bad_chunks > 0 {
+                        report.bad_files.push((e.name.clone(), rf.bad_chunks));
+                    }
                     if rf.bad_chunks > 0 && opts.skip_bad {
                         report.skipped_bad += 1;
                         guard.abort();
@@ -613,7 +676,7 @@ pub fn recover_entries(
 
         let guard = OverwriteGuard::begin(&dest);
         let res: Result<RecoveredFile, String> = if e.data_compressed && !e.resident {
-            recover_compressed_runs(&vol, &dest, &base_name, e, cs, opts.bad_fill, cancel)
+            recover_compressed_runs(&vol, &dest, &base_name, e, cs, opts.bad_fill, retries, cancel)
         } else {
             (|| {
                 let mut f = File::create(&dest)
@@ -642,7 +705,7 @@ pub fn recover_entries(
                                 .and_then(|v| v.checked_mul(cs))
                                 .ok_or_else(|| crate::i18n::tr("ErrOffsetRange").to_string())?;
                             let mut ok = false;
-                            for _ in 0..3 {
+                            for _ in 0..retries {
                                 if vol.read_exact_at(off, &mut buf).is_ok() {
                                     ok = true;
                                     break;
@@ -712,10 +775,16 @@ pub fn recover_entries(
 
         match res {
             Ok(rf) => {
+                if rf.bad_chunks > 0 {
+                    report.bad_files.push((e.name.clone(), rf.bad_chunks));
+                }
                 if rf.bad_chunks > 0 && opts.skip_bad {
                     report.skipped_bad += 1;
                     guard.abort();
                 } else {
+                    if opts.restore_attributes && e.stream_name.is_empty() {
+                        set_file_attributes(&dest, e.file_flags);
+                    }
                     report.files.push(rf);
                     guard.keep();
                 }
@@ -745,6 +814,7 @@ fn recover_compressed_runs(
     e: &MftEntry,
     cs: u64,
     bad_fill: u8,
+    retries: u32,
     cancel: &AtomicBool,
 ) -> Result<RecoveredFile, String> {
     let cu_shift = if e.compression_unit == 0 {
@@ -821,7 +891,7 @@ fn recover_compressed_runs(
             for lcn_opt in &unit {
                 let off = lcn_opt.unwrap().saturating_mul(cs);
                 let mut ok = false;
-                for _ in 0..3 {
+                for _ in 0..retries {
                     if vol.read_exact_at(off, &mut blk).is_ok() {
                         ok = true;
                         break;
@@ -858,7 +928,7 @@ fn recover_compressed_runs(
                 if let Some(lcn) = lcn_opt {
                     let off = lcn.saturating_mul(cs);
                     let mut ok = false;
-                    for _ in 0..3 {
+                    for _ in 0..retries {
                         if vol.read_exact_at(off, &mut blk).is_ok() {
                             ok = true;
                             break;
