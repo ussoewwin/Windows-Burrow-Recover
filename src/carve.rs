@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use memchr::memmem::{self, Finder};
 
+use crate::filetypes::CustomType;
 use crate::recover::{unique_path, RecoverProgress, RecoveredFile, RecoverReport};
 use crate::scan::{read_bitmap, read_mft_runlist, CANCELLED};
 use crate::volume::Volume;
@@ -51,29 +52,32 @@ enum Kind {
     Riff,
     Sqlite,
     Mp4,
+    /// User-defined type: index into the `filetypes.txt` table.
+    Custom(u32),
 }
 
 impl Kind {
-    fn id(self) -> &'static str {
+    fn num(self) -> usize {
         match self {
-            Kind::Zip => "zip",
-            Kind::Png => "png",
-            Kind::Jpg => "jpg",
-            Kind::Pdf => "pdf",
-            Kind::SevenZ => "7z",
-            Kind::Bmp => "bmp",
-            Kind::Gif => "gif",
-            Kind::Riff => "riff",
-            Kind::Sqlite => "sqlite",
-            Kind::Mp4 => "mp4",
+            Kind::Zip => 0,
+            Kind::Png => 1,
+            Kind::Jpg => 2,
+            Kind::Pdf => 3,
+            Kind::SevenZ => 4,
+            Kind::Bmp => 5,
+            Kind::Gif => 6,
+            Kind::Riff => 7,
+            Kind::Sqlite => 8,
+            Kind::Mp4 => 9,
+            Kind::Custom(i) => 100 + i as usize,
         }
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct CarveHit {
-    pub kind: &'static str,
-    pub ext: &'static str,
+    pub kind: String,
+    pub ext: String,
     pub start: u64,
     pub size: u64,
     pub name: String,
@@ -759,7 +763,7 @@ fn mp4_info(vol: &Volume, ftyp_pos: u64, max_size: u64) -> Option<(&'static str,
     }
 }
 
-fn validate(
+fn validate<'a>(
     vol: &Volume,
     kind: Kind,
     abs: u64,
@@ -768,7 +772,8 @@ fn validate(
     chunk: &[u8],
     chunk_abs: u64,
     terms: &mut TermCache,
-) -> Option<(&'static str, &'static str, u64, u64)> {
+    custom: &'a [CustomType],
+) -> Option<(&'a str, &'a str, u64, u64)> {
     match kind {
         Kind::Zip => zip_size(vol, abs, max_size, cancel, chunk, chunk_abs, terms)
             .map(|s| ("zip", "zip", abs, s)),
@@ -784,7 +789,88 @@ fn validate(
         Kind::Riff => riff_info(vol, abs, max_size).map(|(ext, s)| ("riff", ext, abs, s)),
         Kind::Sqlite => sqlite_size(vol, abs, max_size).map(|s| ("sqlite", "sqlite", abs, s)),
         Kind::Mp4 => mp4_info(vol, abs, max_size).map(|(ext, start, s)| ("mp4", ext, start, s)),
+        Kind::Custom(ci) => {
+            let def = custom.get(ci as usize)?;
+            custom_size(vol, def, abs, max_size, cancel)
+                .map(|s| (def.id.as_str(), def.ext.as_str(), abs, s))
+        }
     }
+}
+
+/// Size of a user-defined file type: from the file start to the end marker
+/// (inclusive), searched up to `max_size`.
+fn custom_size(
+    vol: &Volume,
+    def: &CustomType,
+    abs: u64,
+    max_size: u64,
+    cancel: &AtomicBool,
+) -> Option<u64> {
+    if def.end.is_empty() {
+        return None;
+    }
+    let volume_end = if vol.size > 0 { vol.size } else { u64::MAX };
+    let limit = abs.saturating_add(max_size).min(volume_end);
+    let from = abs
+        .saturating_add(def.sig_offset)
+        .saturating_add(def.sig.len() as u64);
+    if from >= limit {
+        return None;
+    }
+    let end_pos = find_forward_plain(vol, from, limit, &def.end, cancel)?;
+    let total = end_pos
+        .checked_add(def.end.len() as u64)?
+        .checked_sub(abs)?;
+    if total == 0 || total > max_size {
+        return None;
+    }
+    Some(total)
+}
+
+/// Plain forward search for `needle` in `[from, limit)` (no cache). Used for
+/// user-defined file types whose terminators vary per type.
+fn find_forward_plain(
+    vol: &Volume,
+    from: u64,
+    limit: u64,
+    needle: &[u8],
+    cancel: &AtomicBool,
+) -> Option<u64> {
+    if needle.is_empty() || from >= limit {
+        return None;
+    }
+    let block = 4 * 1024 * 1024u64;
+    let mut pos = from;
+    let mut tail: Vec<u8> = Vec::new();
+    while pos < limit {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let want = block.min(limit - pos) as usize;
+        let mut buf = vec![0u8; want];
+        let got = vol.read_at(pos, &mut buf).ok()?;
+        buf.truncate(got);
+        if got == 0 {
+            break;
+        }
+        let base = pos.saturating_sub(tail.len() as u64);
+        let mut combined = Vec::with_capacity(tail.len() + buf.len());
+        combined.extend_from_slice(&tail);
+        combined.extend_from_slice(&buf);
+        for p in memmem::find_iter(&combined, needle) {
+            let at = base + p as u64;
+            if at >= from && at < pos + got as u64 {
+                return Some(at);
+            }
+        }
+        let keep = (needle.len() - 1).min(combined.len());
+        tail = combined[combined.len() - keep..].to_vec();
+        pos += got as u64;
+        if got < want {
+            break;
+        }
+    }
+    None
 }
 
 /// Cheap in-memory pre-check run on the already-read chunk before any disk
@@ -938,19 +1024,20 @@ fn validate_inline(kind: Kind, s: &[u8], abs: u64, max_size: u64, vol_size: u64)
 
 fn push_hit(
     hits: &mut Vec<CarveHit>,
-    seen: &mut HashSet<(u64, &'static str)>,
-    kind: &'static str,
-    ext: &'static str,
+    seen: &mut HashSet<(u64, usize)>,
+    kind_num: usize,
+    kind: &str,
+    ext: &str,
     abs: u64,
     size: u64,
 ) {
     if hits.len() >= MAX_CARVE_HITS {
         return;
     }
-    if seen.insert((abs, kind)) {
+    if seen.insert((abs, kind_num)) {
         hits.push(CarveHit {
-            kind,
-            ext,
+            kind: kind.to_string(),
+            ext: ext.to_string(),
             start: abs,
             size,
             name: format!("carved_{}_{:08X}.{}", kind, abs, ext),
@@ -1009,26 +1096,38 @@ pub fn carve_runs(
     let recorded_count = AtomicUsize::new(0);
     let finished = AtomicUsize::new(0);
 
+    // User-defined file types (filetypes.txt), snapshotted for this pass.
+    let custom: Vec<CustomType> = crate::filetypes::custom_snapshot();
+    let builtin: Vec<(&'static [u8], Kind)> = vec![
+        (SIG_ZIP, Kind::Zip),
+        (SIG_PNG, Kind::Png),
+        (SIG_JPG, Kind::Jpg),
+        (SIG_PDF, Kind::Pdf),
+        (SIG_7Z, Kind::SevenZ),
+        (SIG_BMP, Kind::Bmp),
+        (SIG_GIF87, Kind::Gif),
+        (SIG_GIF89, Kind::Gif),
+        (SIG_RIFF, Kind::Riff),
+        (SIG_SQLITE, Kind::Sqlite),
+        (SIG_FTYP, Kind::Mp4),
+    ];
     let results: Vec<Result<Vec<CarveHit>, String>> = std::thread::scope(|scope| {
         let mut handles = Vec::new();
         for _ in 0..threads {
             handles.push(scope.spawn(|| -> Result<Vec<CarveHit>, String> {
-                let sigs: Vec<(&'static [u8], Kind)> = vec![
-                    (SIG_ZIP, Kind::Zip),
-                    (SIG_PNG, Kind::Png),
-                    (SIG_JPG, Kind::Jpg),
-                    (SIG_PDF, Kind::Pdf),
-                    (SIG_7Z, Kind::SevenZ),
-                    (SIG_BMP, Kind::Bmp),
-                    (SIG_GIF87, Kind::Gif),
-                    (SIG_GIF89, Kind::Gif),
-                    (SIG_RIFF, Kind::Riff),
-                    (SIG_SQLITE, Kind::Sqlite),
-                    (SIG_FTYP, Kind::Mp4),
-                ];
-                let finders: Vec<Finder> = sigs.iter().map(|(n, _)| Finder::new(n)).collect();
+                let mut sigs: Vec<(Vec<u8>, Kind)> = builtin
+                    .iter()
+                    .map(|(n, k)| (n.to_vec(), *k))
+                    .collect();
+                for (ci, c) in custom.iter().enumerate() {
+                    if !c.sig.is_empty() && !c.end.is_empty() {
+                        sigs.push((c.sig.clone(), Kind::Custom(ci as u32)));
+                    }
+                }
+                let finders: Vec<Finder> =
+                    sigs.iter().map(|(n, _)| Finder::new(n.as_slice())).collect();
                 let mut local_hits: Vec<CarveHit> = Vec::new();
-                let mut seen: HashSet<(u64, &'static str)> = HashSet::new();
+                let mut seen: HashSet<(u64, usize)> = HashSet::new();
                 let mut terms = TermCache::new();
                 let vol_size = vol.size;
                 let result = (|| -> Result<(), String> {
@@ -1088,13 +1187,26 @@ pub fn carve_runs(
                                     if !fast_precheck(kind, &buf[p..]) {
                                         continue;
                                     }
-                                    let abs = abs_start + p as u64;
+                                    let sig_abs = abs_start + p as u64;
+                                    let abs = match kind {
+                                        Kind::Custom(ci) => {
+                                            let off = custom
+                                                .get(ci as usize)
+                                                .map(|c| c.sig_offset)
+                                                .unwrap_or(0);
+                                            match sig_abs.checked_sub(off) {
+                                                Some(v) => v,
+                                                None => continue,
+                                            }
+                                        }
+                                        _ => sig_abs,
+                                    };
                                     let key_start = if kind == Kind::Mp4 {
                                         abs.saturating_sub(4)
                                     } else {
                                         abs
                                     };
-                                    if seen.contains(&(key_start, kind.id())) {
+                                    if seen.contains(&(key_start, kind.num())) {
                                         continue;
                                     }
                                     // A cluster in use ($Bitmap) belongs to an
@@ -1126,6 +1238,7 @@ pub fn carve_runs(
                                             buf,
                                             abs_start,
                                             &mut terms,
+                                            &custom,
                                         ),
                                     };
                                     if let Some((kid, ext, start, size)) = valid {
@@ -1136,6 +1249,7 @@ pub fn carve_runs(
                                             push_hit(
                                                 &mut local_hits,
                                                 &mut seen,
+                                                kind.num(),
                                                 kid,
                                                 ext,
                                                 start,
@@ -1181,9 +1295,9 @@ pub fn carve_runs(
     }
     hits.sort_by_key(|h| h.start);
     let mut dedup: Vec<CarveHit> = Vec::with_capacity(hits.len());
-    let mut keys: HashSet<(u64, &'static str)> = HashSet::new();
+    let mut keys: HashSet<(u64, String)> = HashSet::new();
     for h in hits {
-        if keys.insert((h.start, h.kind)) {
+        if keys.insert((h.start, h.kind.clone())) {
             dedup.push(h);
         }
     }

@@ -2228,7 +2228,7 @@ impl App {
                 for i in range {
                     let (kind, start, size, name) = {
                         let h = &self.carve_hits[i];
-                        (h.kind, h.start, h.size, h.name.clone())
+                        (h.kind.clone(), h.start, h.size, h.name.clone())
                     };
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;

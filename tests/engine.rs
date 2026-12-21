@@ -744,7 +744,7 @@ fn synthetic_ntfs_scan_recover_carve() {
             panic!(
                 "missing {} hit: {:?}",
                 kind,
-                cres.hits.iter().map(|h| (h.kind, h.start, h.size)).collect::<Vec<_>>()
+                cres.hits.iter().map(|h| (h.kind.clone(), h.start, h.size)).collect::<Vec<_>>()
             )
         });
         assert_eq!(h.start, start, "{} start", kind);
@@ -754,7 +754,7 @@ fn synthetic_ntfs_scan_recover_carve() {
     assert!(cres
         .hits
         .iter()
-        .all(|h| matches!(h.kind, "png" | "zip" | "7z" | "bmp" | "gif" | "riff" | "sqlite" | "mp4")));
+        .all(|h| matches!(h.kind.as_str(), "png" | "zip" | "7z" | "bmp" | "gif" | "riff" | "sqlite" | "mp4")));
 
     let carved_dir = dir.join("carved");
     let crep = carve::recover_hits(img, &[png.clone(), zip.clone()], &carved_dir, &cancel, &|_| {})
@@ -1016,7 +1016,7 @@ fn parallel_carve_across_chunk_boundaries() {
                     off,
                     res.hits
                         .iter()
-                        .map(|h| (h.kind, h.start, h.size))
+                        .map(|h| (h.kind.clone(), h.start, h.size))
                         .collect::<Vec<_>>()
                 )
             });

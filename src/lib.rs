@@ -1,5 +1,6 @@
 pub mod app;
 pub mod carve;
+pub mod filetypes;
 pub mod fsdetect;
 pub mod fsother;
 pub mod i18n;
