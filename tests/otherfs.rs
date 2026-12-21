@@ -525,3 +525,251 @@ fn apfs_raw_file_search_recovers_png() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ============================================================ Ext4 extent tree + slack dirent
+
+#[test]
+fn ext4_extents_and_slack_dirent_and_existing() {
+    let dir = std::env::temp_dir().join(format!("wdr_ext4_ext_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img_path = dir.join("ext4.img");
+    let mut img = vec![0u8; 4096 * 1024];
+
+    // superblock at 1024
+    put_u16(&mut img, 1024 + 0x38, 0xEF53);
+    put_u32(&mut img, 1024 + 0, 128);
+    put_u32(&mut img, 1024 + 4, 4096);
+    put_u32(&mut img, 1024 + 20, 1);
+    put_u32(&mut img, 1024 + 24, 0); // block size 1024
+    put_u32(&mut img, 1024 + 32, 4096);
+    put_u32(&mut img, 1024 + 40, 128);
+    put_u32(&mut img, 1024 + 76, 1);
+    put_u16(&mut img, 1024 + 88, 128);
+    put_u32(&mut img, 2048 + 8, 5);
+    let table_off = 5 * 1024;
+
+    let write_ext4_inode = |img: &mut [u8], idx: usize, mode: u16, size: u32, dtime: u32, links: u16, phys_blk: u32, len: u16| {
+        let off = table_off + idx * 128;
+        let e = &mut img[off..off + 128];
+        put_u16(e, 0, mode);
+        put_u32(e, 4, size);
+        put_u32(e, 8, 1700000000);
+        put_u32(e, 12, 1700000000);
+        put_u32(e, 16, 1700000000);
+        put_u32(e, 20, dtime);
+        put_u16(e, 26, links);
+        put_u32(e, 28, (len as u32) * 2);
+        put_u32(e, 32, 0x0008_0000); // EXT4_EXTENTS_FL
+        // extent header at 0x28: magic=0xF30A, entries=1, max=4, depth=0
+        put_u16(e, 0x28, 0xF30A);
+        put_u16(e, 0x28 + 2, 1);
+        put_u16(e, 0x28 + 4, 4);
+        put_u16(e, 0x28 + 6, 0);
+        // extent leaf at 0x28+12: ee_block=0, ee_len=len, ee_start_hi=0, ee_start_lo=phys_blk
+        put_u32(e, 0x28 + 12, 0);
+        put_u16(e, 0x28 + 16, len);
+        put_u16(e, 0x28 + 18, 0);
+        put_u32(e, 0x28 + 20, phys_blk);
+    };
+
+    // Root dir inode #2 (index 1), extent block 30.
+    write_ext4_inode(&mut img, 1, 0x41ED, 1024, 0, 2, 30, 1);
+    // Deleted file inode #12 (index 11), extent blocks 50..52 (2048 bytes).
+    write_ext4_inode(&mut img, 11, 0x81A4, 1800, 1700000005, 0, 50, 2);
+    // Live file inode #13 (index 12), extent block 55 (300 bytes).
+    write_ext4_inode(&mut img, 12, 0x81A4, 300, 0, 1, 55, 1);
+
+    // Root dir block 30: "." (12) + ".." (1012, slack holds deleted "gone.dat" -> inode 12) + no, let's put "live.txt" (13) too.
+    let d = &mut img[30 * 1024..31 * 1024];
+    put_u32(d, 0, 2);
+    put_u16(d, 4, 12);
+    d[6] = 1;
+    d[7] = 2;
+    d[8] = b'.';
+    // ".." covers offset 12..40, leaving deleted "gone.dat" in its slack at offset 24!
+    put_u32(d, 12, 2);
+    put_u16(d, 16, 28);
+    d[18] = 2;
+    d[19] = 2;
+    d[20] = b'.';
+    d[21] = b'.';
+    // Deleted dirent in slack at offset 24: "gone.dat" -> inode 12
+    put_u32(d, 24, 12);
+    put_u16(d, 28, 16);
+    d[30] = 8;
+    d[31] = 1;
+    d[32..40].copy_from_slice(b"gone.dat");
+    // Live entry "live.txt" at offset 40 covering rest of block.
+    put_u32(d, 40, 13);
+    put_u16(d, 44, (1024 - 40) as u16);
+    d[46] = 8;
+    d[47] = 1;
+    d[48..56].copy_from_slice(b"live.txt");
+
+    let pat_del: Vec<u8> = (0..1800).map(|i| (i % 211) as u8 + 7).collect();
+    img[50 * 1024..50 * 1024 + 1800].copy_from_slice(&pat_del);
+    let pat_live: Vec<u8> = (0..300).map(|i| (i % 131) as u8 + 9).collect();
+    img[55 * 1024..55 * 1024 + 300].copy_from_slice(&pat_live);
+
+    std::fs::write(&img_path, &img).unwrap();
+    let p = img_path.to_str().unwrap();
+    let cancel = AtomicBool::new(false);
+
+    let res = scan::scan_volume(
+        p,
+        &ScanOptions {
+            check_bitmap: true,
+            include_existing: true,
+        },
+        &cancel,
+        &|_| {},
+    )
+    .expect("ext4 scan");
+    let gone = res
+        .entries
+        .iter()
+        .find(|e| e.name == "gone.dat")
+        .expect("deleted ext4 file name recovered from slack space");
+    assert!(gone.deleted);
+    assert_eq!(gone.size, 1800);
+
+    let live = res
+        .entries
+        .iter()
+        .find(|e| e.name == "live.txt")
+        .expect("live ext4 file listed with include_existing=true");
+    assert!(!live.deleted);
+
+    let rep = recover::recover_entries(
+        p,
+        &[gone.clone(), live.clone()],
+        &dir.join("out"),
+        false,
+        &recover::RecoverOptions::default(),
+        &cancel,
+        &|_| {},
+    )
+    .expect("ext4 recover");
+    assert!(rep.errors.is_empty(), "errors={:?}", rep.errors);
+    let f_gone = rep.files.iter().find(|f| f.name == "gone.dat").unwrap();
+    assert_eq!(std::fs::read(&f_gone.path).unwrap(), pat_del);
+    let f_live = rep.files.iter().find(|f| f.name == "live.txt").unwrap();
+    assert_eq!(std::fs::read(&f_live.path).unwrap(), pat_live);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ============================================================ exFAT NoFatChain
+
+#[test]
+fn exfat_no_fat_chain_subdir_and_file() {
+    let dir = std::env::temp_dir().join(format!("wdr_exfat_nfc_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img_path = dir.join("exfat_nfc.img");
+    let mut img = vec![0u8; 4096 * 512];
+
+    let b = &mut img[0..512];
+    b[0] = 0xEB;
+    b[1] = 0x76;
+    b[2] = 0x90;
+    b[3..11].copy_from_slice(b"EXFAT   ");
+    put_u64(b, 72, 4096);
+    put_u32(b, 80, 24);
+    put_u32(b, 84, 32);
+    put_u32(b, 88, 128);
+    put_u32(b, 92, 3968);
+    put_u32(b, 96, 2);
+    put_u32(b, 100, 0x1234_5678);
+    put_u16(b, 104, 0x0100);
+    b[108] = 9; // 512 B sectors
+    b[109] = 0; // 1 sector/cluster
+    b[110] = 1;
+    b[111] = 0x80;
+    b[510] = 0x55;
+    b[511] = 0xAA;
+
+    // Only mark root cluster 2 EOC in FAT; leave SUBDIR (clusters 3,4) and file (clusters 10,11)
+    // WITHOUT FAT chain entries (NoFatChain = 0x02).
+    let fat_off = 24 * 512;
+    put_u32(&mut img, fat_off + 2 * 4, 0xFFFF_FFFF);
+    // Deliberately put bogus FAT link on cluster 3 -> cluster 999 to prove NoFatChain skips FAT.
+    put_u32(&mut img, fat_off + 3 * 4, 999);
+    put_u32(&mut img, fat_off + 10 * 4, 888);
+
+    let exfat_nfc_set = |out: &mut Vec<u8>, deleted: bool, attr: u16, first: u32, len: u64, name: &str| {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let n_names = (units.len() + 14) / 15;
+        let inuse: u8 = if deleted { 0 } else { 0x80 };
+        let mut file = [0u8; 32];
+        file[0] = 0x05 | inuse;
+        file[1] = (1 + n_names) as u8;
+        put_u16(&mut file, 4, attr);
+        out.extend_from_slice(&file);
+        let mut stream = [0u8; 32];
+        stream[0] = 0x40 | inuse;
+        stream[1] = 0x02; // GeneralSecondaryFlags: NoFatChain
+        stream[3] = units.len() as u8;
+        put_u64(&mut stream, 8, len);
+        put_u32(&mut stream, 20, first);
+        put_u64(&mut stream, 24, len);
+        out.extend_from_slice(&stream);
+        for k in 0..n_names {
+            let mut ne = [0u8; 32];
+            ne[0] = 0x41 | inuse;
+            for i in 0..15 {
+                let idx = k * 15 + i;
+                let u: u16 = if idx < units.len() { units[idx] } else { 0 };
+                put_u16(&mut ne, 2 + i * 2, u);
+            }
+            out.extend_from_slice(&ne);
+        }
+    };
+
+    // Root cluster 2 -> sector 128: SUBDIR spans 2 contiguous clusters (3, 4 -> 1024 bytes).
+    let mut root = Vec::new();
+    exfat_nfc_set(&mut root, false, 0x10, 3, 1024, "DIRNFC");
+    img[128 * 512..128 * 512 + root.len()].copy_from_slice(&root);
+
+    // Fill cluster 3 (sector 129) with unused non-zero markers (0x01) so the
+    // directory parser continues into the 2nd cluster (cluster 4 -> sector 130).
+    for slot in 0..(512 / 32) {
+        img[129 * 512 + slot * 32] = 0x01;
+    }
+    let mut sub2 = Vec::new();
+    exfat_nfc_set(&mut sub2, true, 0x20, 10, 900, "second_cluster.bin");
+    img[130 * 512..130 * 512 + sub2.len()].copy_from_slice(&sub2);
+
+    // Data spans contiguous clusters 10 & 11 (sectors 136, 137).
+    let pat: Vec<u8> = (0..900).map(|i| (i % 223) as u8 + 11).collect();
+    img[136 * 512..136 * 512 + 900].copy_from_slice(&pat);
+
+    std::fs::write(&img_path, &img).unwrap();
+    let p = img_path.to_str().unwrap();
+    let cancel = AtomicBool::new(false);
+
+    let res = scan::scan_volume(p, &ScanOptions::default(), &cancel, &|_| {}).unwrap();
+    let entry = res
+        .entries
+        .iter()
+        .find(|e| e.name == "second_cluster.bin")
+        .expect("must read 2nd cluster of NoFatChain directory");
+    assert_eq!(entry.full_path, "DIRNFC\\second_cluster.bin");
+    assert_eq!(entry.size, 900);
+
+    let rep = recover::recover_entries(
+        p,
+        std::slice::from_ref(entry),
+        &dir.join("out"),
+        false,
+        &recover::RecoverOptions::default(),
+        &cancel,
+        &|_| {},
+    )
+    .unwrap();
+    assert!(rep.errors.is_empty(), "errors={:?}", rep.errors);
+    assert_eq!(std::fs::read(&rep.files[0].path).unwrap(), pat);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

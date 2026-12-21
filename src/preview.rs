@@ -8,8 +8,10 @@
 use crate::recover::classify_cluster;
 use crate::scan::MftEntry;
 
-/// Bytes read for one preview.
+/// Bytes read for one hex/text preview.
 pub const PREVIEW_MAX: usize = 64 * 1024;
+/// Bytes read for decoding an image preview (up to 16 MiB).
+pub const IMAGE_PREVIEW_MAX: usize = 16 * 1024 * 1024;
 
 pub struct PreviewData {
     /// Preview bytes (start of the file).
@@ -41,9 +43,20 @@ pub fn read_preview(volume_path: &str, e: &MftEntry, max_bytes: usize) -> Result
         out.extend_from_slice(&e.resident_data[..n]);
     } else if let Some(bs) = e.byte_start {
         let mut buf = vec![0u8; want];
-        let n = vol.read_at(bs, &mut buf).unwrap_or(0);
-        buf.truncate(n);
-        out = buf;
+        let mut ok = false;
+        let mut got = 0usize;
+        for _ in 0..2 {
+            if let Ok(n) = vol.read_at(bs, &mut buf) {
+                got = n;
+                ok = true;
+                break;
+            }
+        }
+        if ok && got > 0 {
+            buf.truncate(got);
+            let _ = vol.try_alternates(bs, &mut buf, cs as usize);
+            out = buf;
+        }
     } else {
         'runs: for run in &e.runs {
             if out.len() >= want {
@@ -57,11 +70,19 @@ pub fn read_preview(volume_path: &str, e: &MftEntry, max_bytes: usize) -> Result
                     while left > 0 && out.len() < want {
                         let n = (left as usize).min(want - out.len()).min(1024 * 1024);
                         let mut buf = vec![0u8; n];
-                        let got = vol.read_at(off, &mut buf).unwrap_or(0);
+                        let mut got = 0usize;
+                        for _ in 0..2 {
+                            if let Ok(g) = vol.read_at(off, &mut buf) {
+                                got = g;
+                                break;
+                            }
+                        }
                         if got == 0 {
                             break 'runs;
                         }
-                        out.extend_from_slice(&buf[..got]);
+                        buf.truncate(got);
+                        let _ = vol.try_alternates(off, &mut buf, cs as usize);
+                        out.extend_from_slice(&buf);
                         off += got as u64;
                         left -= got as u64;
                     }
@@ -88,6 +109,13 @@ pub fn read_preview(volume_path: &str, e: &MftEntry, max_bytes: usize) -> Result
         }
         off += csz;
     }
+    if off < out.len() {
+        match classify_cluster(&out[off..]) {
+            0 => data += 1,
+            1 => ff += 1,
+            _ => zero += 1,
+        }
+    }
     let truncated = (out.len() as u64) < total;
     Ok(PreviewData {
         bytes: out,
@@ -96,6 +124,34 @@ pub fn read_preview(volume_path: &str, e: &MftEntry, max_bytes: usize) -> Result
         clusters: (data, ff, zero),
         cluster_size: cs,
     })
+}
+
+/// Load preview bytes for an entry, decoding images up to `IMAGE_PREVIEW_MAX`
+/// before truncating `bytes` to `PREVIEW_MAX` so the hex/text viewer stays fast.
+pub fn load_preview_entry(
+    volume_path: &str,
+    e: &MftEntry,
+    is_image: bool,
+) -> Result<(PreviewData, Option<(usize, usize, Vec<u8>)>, Option<String>), String> {
+    let limit = if is_image {
+        IMAGE_PREVIEW_MAX
+    } else {
+        PREVIEW_MAX
+    };
+    let mut pv = read_preview(volume_path, e, limit)?;
+    let mut decoded = None;
+    let mut img_err = None;
+    if is_image {
+        match decode_image(&pv.bytes) {
+            Ok(img) => decoded = Some(img),
+            Err(err) => img_err = Some(err),
+        }
+    }
+    if pv.bytes.len() > PREVIEW_MAX {
+        pv.bytes.truncate(PREVIEW_MAX);
+        pv.truncated = (pv.bytes.len() as u64) < pv.total_size;
+    }
+    Ok((pv, decoded, img_err))
 }
 
 /// One hex-dump row (16 bytes): offset, hex bytes and ASCII column.

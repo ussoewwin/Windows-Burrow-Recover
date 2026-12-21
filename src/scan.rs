@@ -9,8 +9,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ntfs::{
-    self, apply_fixups, iter_attributes, parse_file_name, parse_record_header, parse_runlist,
-    AttrRef, BootInfo, DataRun, FileNameAttr, ATTR_DATA, ATTR_FILE_NAME,
+    self, apply_fixups, iter_attributes, parse_attribute_list, parse_file_name,
+    parse_record_header, parse_runlist, parse_standard_info, AttrRef, BootInfo, DataRun,
+    FileNameAttr, StandardInfo, ATTR_ATTRIBUTE_LIST, ATTR_DATA, ATTR_FILE_NAME,
+    ATTR_STANDARD_INFORMATION,
 };
 use crate::volume::{drive_prefix, Volume};
 
@@ -39,6 +41,10 @@ pub struct MftEntry {
     pub start_vcn: u64,
     pub data_compressed: bool,
     pub data_encrypted: bool,
+    /// True for deleted entries (false for live/existing entries included via `include_existing`).
+    pub deleted: bool,
+    /// NTFS compression unit shift (typically 4 -> 16 clusters).
+    pub compression_unit: u8,
     /// From $Bitmap: Some(true) = every cluster of the file is currently free,
     /// Some(false) = at least one cluster is allocated again (reused), None = unknown.
     pub clusters_free: Option<bool>,
@@ -50,11 +56,15 @@ pub struct MftEntry {
 #[derive(Clone, Debug)]
 pub struct ScanOptions {
     pub check_bitmap: bool,
+    pub include_existing: bool,
 }
 
 impl Default for ScanOptions {
     fn default() -> Self {
-        ScanOptions { check_bitmap: true }
+        ScanOptions {
+            check_bitmap: true,
+            include_existing: false,
+        }
     }
 }
 
@@ -80,6 +90,8 @@ pub struct ScanResult {
     pub raw_in_use: usize,
     /// Full-volume raw pass: the hit cap was reached (see `raw_found`).
     pub raw_truncated: bool,
+    /// Full-volume raw pass: unreadable sub-chunks skipped during scan.
+    pub raw_bad_chunks: u64,
     /// Filesystem metadata pass: the entry cap was reached.
     pub truncated: bool,
 }
@@ -91,6 +103,7 @@ pub struct RawScanStats {
     pub listed: usize,
     pub in_use: usize,
     pub truncated: bool,
+    pub bad_chunks: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -111,7 +124,7 @@ struct ParsedRecord {
     dir: Option<DirNode>,
     entry: Option<MftEntry>,
     /// (base record number, $DATA segment) when this is an extension record.
-    ext: Option<(u64, DataSegment)>,
+    ext: Vec<(u64, DataSegment)>,
 }
 
 /// Open a volume (raw device or image file), read the boot sector and
@@ -133,6 +146,52 @@ pub fn open_and_boot(path: &str) -> Result<(Volume, BootInfo), String> {
     Ok((vol, boot))
 }
 
+fn merge_data_segments(mut segs: Vec<DataSegment>) -> (Vec<DataRun>, u64, u64) {
+    segs.sort_by_key(|s| s.start_vcn);
+    let mut runs: Vec<DataRun> = Vec::new();
+    let mut covered = 0u64;
+    let mut real = 0u64;
+    let mut alloc = 0u64;
+    for s in &segs {
+        if s.start_vcn == 0 {
+            if s.real_size > 0 {
+                real = s.real_size;
+            }
+            if s.allocated_size > 0 {
+                alloc = s.allocated_size;
+            }
+        }
+        if s.start_vcn != covered {
+            if s.start_vcn < covered {
+                continue;
+            }
+            break;
+        }
+        for r in &s.runs {
+            covered += r.clusters;
+            runs.push(r.clone());
+        }
+    }
+    (runs, real, alloc)
+}
+
+fn read_attr_list_bytes(
+    vol: &Volume,
+    boot: &BootInfo,
+    a: &AttrRef,
+) -> Option<Vec<u8>> {
+    if a.resident {
+        return Some(a.value.to_vec());
+    }
+    if a.real_size == 0 || a.real_size > 16 * 1024 * 1024 {
+        return None;
+    }
+    let runs = parse_runlist(a.runlist);
+    let mut buf = vec![0u8; a.real_size as usize];
+    read_stream_range(vol, boot, &runs, 0, &mut buf).ok()?;
+    Some(buf)
+}
+
 pub fn read_mft_runlist(vol: &Volume, boot: &BootInfo) -> Result<Vec<DataRun>, String> {
     let off = boot
         .mft_lcn
@@ -144,13 +203,57 @@ pub fn read_mft_runlist(vol: &Volume, boot: &BootInfo) -> Result<Vec<DataRun>, S
     let hdr = parse_record_header(&rec)
         .ok_or_else(|| "$MFT レコード 0 が FILE レコードではありません".to_string())?;
     let attrs = iter_attributes(&rec, hdr.first_attr, hdr.used_size);
-    for a in attrs {
+    let mut segs: Vec<DataSegment> = Vec::new();
+    let mut attr_list_bytes: Option<Vec<u8>> = None;
+    for a in &attrs {
         if a.attr_type == ATTR_DATA && a.name.is_empty() && !a.resident {
             let runs = parse_runlist(a.runlist);
             if !runs.is_empty() {
-                return Ok(runs);
+                segs.push(DataSegment {
+                    start_vcn: a.start_vcn,
+                    runs,
+                    real_size: a.real_size,
+                    allocated_size: a.allocated_size,
+                });
+            }
+        } else if a.attr_type == ATTR_ATTRIBUTE_LIST {
+            attr_list_bytes = read_attr_list_bytes(vol, boot, a);
+        }
+    }
+    if let Some(al_bytes) = attr_list_bytes {
+        let mut seen_recs = std::collections::HashSet::new();
+        seen_recs.insert(0u64);
+        for item in parse_attribute_list(&al_bytes) {
+            if item.attr_type != ATTR_DATA || !item.name.is_empty() || !seen_recs.insert(item.record_no) {
+                continue;
+            }
+            let (cur_runs, _, _) = merge_data_segments(segs.clone());
+            if cur_runs.is_empty() {
+                break;
+            }
+            if let Ok(ext_raw) = read_mft_record_at(vol, boot, &cur_runs, item.record_no) {
+                let ext_rec = apply_fixups(&ext_raw, boot.bytes_per_sector as usize);
+                if let Some(ext_hdr) = parse_record_header(&ext_rec) {
+                    for ea in iter_attributes(&ext_rec, ext_hdr.first_attr, ext_hdr.used_size) {
+                        if ea.attr_type == ATTR_DATA && ea.name.is_empty() && !ea.resident {
+                            let eruns = parse_runlist(ea.runlist);
+                            if !eruns.is_empty() {
+                                segs.push(DataSegment {
+                                    start_vcn: ea.start_vcn,
+                                    runs: eruns,
+                                    real_size: ea.real_size,
+                                    allocated_size: ea.allocated_size,
+                                });
+                            }
+                        }
+                    }
+                }
             }
         }
+    }
+    let (runs, _, _) = merge_data_segments(segs);
+    if !runs.is_empty() {
+        return Ok(runs);
     }
     Err("$MFT の $DATA ランリストを取得できません".to_string())
 }
@@ -231,22 +334,57 @@ pub fn read_bitmap(vol: &Volume, boot: &BootInfo, mft_runs: &[DataRun]) -> Resul
     let hdr = parse_record_header(&rec)
         .ok_or_else(|| "$Bitmap レコードが FILE レコードではありません".to_string())?;
     let attrs = iter_attributes(&rec, hdr.first_attr, hdr.used_size);
-    for a in attrs {
+    let mut segs: Vec<DataSegment> = Vec::new();
+    let mut attr_list_bytes: Option<Vec<u8>> = None;
+    for a in &attrs {
         if a.attr_type == ATTR_DATA && a.name.is_empty() {
             if a.resident {
                 return Ok(a.value.to_vec());
             }
-            let size = a.real_size;
-            if size > 2 * 1024 * 1024 * 1024u64 {
-                return Err("$Bitmap が大きすぎます".to_string());
-            }
-            let runs = parse_runlist(a.runlist);
-            let mut data = vec![0u8; size as usize];
-            read_stream_range(vol, boot, &runs, 0, &mut data)?;
-            return Ok(data);
+            segs.push(DataSegment {
+                start_vcn: a.start_vcn,
+                runs: parse_runlist(a.runlist),
+                real_size: a.real_size,
+                allocated_size: a.allocated_size,
+            });
+        } else if a.attr_type == ATTR_ATTRIBUTE_LIST {
+            attr_list_bytes = read_attr_list_bytes(vol, boot, a);
         }
     }
-    Err("$Bitmap に $DATA 属性がありません".to_string())
+    if let Some(al_bytes) = attr_list_bytes {
+        let mut seen_recs = std::collections::HashSet::new();
+        seen_recs.insert(6u64);
+        for item in parse_attribute_list(&al_bytes) {
+            if item.attr_type != ATTR_DATA || !item.name.is_empty() || !seen_recs.insert(item.record_no) {
+                continue;
+            }
+            if let Ok(ext_raw) = read_mft_record_at(vol, boot, mft_runs, item.record_no) {
+                let ext_rec = apply_fixups(&ext_raw, boot.bytes_per_sector as usize);
+                if let Some(ext_hdr) = parse_record_header(&ext_rec) {
+                    for ea in iter_attributes(&ext_rec, ext_hdr.first_attr, ext_hdr.used_size) {
+                        if ea.attr_type == ATTR_DATA && ea.name.is_empty() && !ea.resident {
+                            segs.push(DataSegment {
+                                start_vcn: ea.start_vcn,
+                                runs: parse_runlist(ea.runlist),
+                                real_size: ea.real_size,
+                                allocated_size: ea.allocated_size,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if segs.is_empty() {
+        return Err("$Bitmap に $DATA 属性がありません".to_string());
+    }
+    let (runs, size, _) = merge_data_segments(segs);
+    if size > 2 * 1024 * 1024 * 1024u64 {
+        return Err("$Bitmap が大きすぎます".to_string());
+    }
+    let mut data = vec![0u8; size as usize];
+    read_stream_range(vol, boot, &runs, 0, &mut data)?;
+    Ok(data)
 }
 
 fn ns_rank(ns: u8) -> u8 {
@@ -274,18 +412,23 @@ fn name_better(cur: &Option<FileNameAttr>, cand: &FileNameAttr) -> bool {
     }
 }
 
-fn process_record(rec_raw: &[u8], record_no: u64, sector_size: usize) -> Option<ParsedRecord> {
+fn process_record(
+    rec_raw: &[u8],
+    record_no: u64,
+    sector_size: usize,
+    include_existing: bool,
+) -> Option<ParsedRecord> {
     let rec = apply_fixups(rec_raw, sector_size);
     let hdr = parse_record_header(&rec)?;
     let attrs = iter_attributes(&rec, hdr.first_attr, hdr.used_size);
     if hdr.base_ref != 0 {
-        // Extension record of an $ATTRIBUTE_LIST: collect its unnamed $DATA
-        // segment so the base entry's runlist can be completed after the walk.
+        // Extension record of an $ATTRIBUTE_LIST: collect all unnamed $DATA
+        // segments so the base entry's runlist can be completed after the walk.
         let base = hdr.base_ref & 0x0000_FFFF_FFFF_FFFF;
-        let mut ext = None;
+        let mut ext = Vec::new();
         for a in &attrs {
             if a.attr_type == ATTR_DATA && a.name.is_empty() && !a.resident {
-                ext = Some((
+                ext.push((
                     base,
                     DataSegment {
                         start_vcn: a.start_vcn,
@@ -294,7 +437,6 @@ fn process_record(rec_raw: &[u8], record_no: u64, sector_size: usize) -> Option<
                         allocated_size: a.allocated_size,
                     },
                 ));
-                break;
             }
         }
         return Some(ParsedRecord {
@@ -304,10 +446,16 @@ fn process_record(rec_raw: &[u8], record_no: u64, sector_size: usize) -> Option<
         });
     }
 
+    let mut std_info: Option<StandardInfo> = None;
     let mut chosen: Option<FileNameAttr> = None;
     let mut data_attr: Option<&AttrRef> = None;
     for a in &attrs {
         match a.attr_type {
+            ATTR_STANDARD_INFORMATION if a.resident => {
+                if std_info.is_none() {
+                    std_info = parse_standard_info(a.value);
+                }
+            }
             ATTR_FILE_NAME if a.resident => {
                 if let Some(f) = parse_file_name(a.value) {
                     if name_better(&chosen, &f) {
@@ -328,16 +476,30 @@ fn process_record(rec_raw: &[u8], record_no: u64, sector_size: usize) -> Option<
         None => return None,
     };
 
+    let created = std_info
+        .as_ref()
+        .map(|s| if s.created != 0 { s.created } else { fname.created })
+        .unwrap_or(fname.created);
+    let modified = std_info
+        .as_ref()
+        .map(|s| if s.modified != 0 { s.modified } else { fname.modified })
+        .unwrap_or(fname.modified);
+    let accessed = std_info
+        .as_ref()
+        .map(|s| if s.accessed != 0 { s.accessed } else { fname.accessed })
+        .unwrap_or(fname.accessed);
+    let deleted = !hdr.in_use;
+
     if hdr.is_dir {
         let dir = DirNode {
             name: fname.name.clone(),
             parent: fname.parent_record,
         };
-        if hdr.in_use {
+        if hdr.in_use && (!include_existing || record_no < 16) {
             return Some(ParsedRecord {
                 dir: Some(dir),
                 entry: None,
-                ext: None,
+                ext: Vec::new(),
             });
         }
         let entry = MftEntry {
@@ -351,9 +513,9 @@ fn process_record(rec_raw: &[u8], record_no: u64, sector_size: usize) -> Option<
             full_path: String::new(),
             size: 0,
             allocated: 0,
-            created: fname.created,
-            modified: fname.modified,
-            accessed: fname.accessed,
+            created,
+            modified,
+            accessed,
             file_flags: fname.flags,
             resident: false,
             resident_data: Vec::new(),
@@ -361,6 +523,8 @@ fn process_record(rec_raw: &[u8], record_no: u64, sector_size: usize) -> Option<
             start_vcn: 0,
             data_compressed: false,
             data_encrypted: false,
+            deleted,
+            compression_unit: 0,
             clusters_free: None,
             byte_start: None,
             byte_len: 0,
@@ -368,15 +532,16 @@ fn process_record(rec_raw: &[u8], record_no: u64, sector_size: usize) -> Option<
         return Some(ParsedRecord {
             dir: Some(dir),
             entry: Some(entry),
-            ext: None,
+            ext: Vec::new(),
         });
     }
 
-    if hdr.in_use {
+    if hdr.in_use && (!include_existing || record_no < 16) {
         return None;
     }
 
     let start_vcn = data_attr.map(|a| a.start_vcn).unwrap_or(0);
+    let compression_unit = data_attr.map(|a| a.compression_unit).unwrap_or(0);
     let (resident, resident_data, runs, size, allocated, compressed, encrypted) = match data_attr {
         Some(a) if a.resident => (
             true,
@@ -410,9 +575,9 @@ fn process_record(rec_raw: &[u8], record_no: u64, sector_size: usize) -> Option<
         full_path: String::new(),
         size,
         allocated,
-        created: fname.created,
-        modified: fname.modified,
-        accessed: fname.accessed,
+        created,
+        modified,
+        accessed,
         file_flags: fname.flags,
         resident,
         resident_data,
@@ -420,6 +585,8 @@ fn process_record(rec_raw: &[u8], record_no: u64, sector_size: usize) -> Option<
         start_vcn,
         data_compressed: compressed,
         data_encrypted: encrypted,
+        deleted,
+        compression_unit,
         clusters_free: None,
         byte_start: None,
         byte_len: 0,
@@ -427,7 +594,7 @@ fn process_record(rec_raw: &[u8], record_no: u64, sector_size: usize) -> Option<
     Some(ParsedRecord {
         dir: None,
         entry: Some(entry),
-        ext: None,
+        ext: Vec::new(),
     })
 }
 
@@ -470,7 +637,7 @@ pub fn scan_volume(
 ) -> Result<ScanResult, String> {
     let (vol, fs) = crate::fsdetect::open_any(path)?;
     if fs.kind != crate::fsdetect::FsKind::Ntfs {
-        return crate::fsother::scan_other(&vol, &fs, cancel, progress);
+        return crate::fsother::scan_other(&vol, &fs, opts.include_existing, cancel, progress);
     }
     let boot = fs
         .boot
@@ -532,16 +699,19 @@ pub fn scan_volume(
                 while pos + rec_size as usize <= data.len() {
                     let rec = &data[pos..pos + rec_size as usize];
                     if &rec[0..4] == b"FILE" {
-                        if let Some(parsed) =
-                            process_record(rec, next_record_no, boot.bytes_per_sector as usize)
-                        {
+                        if let Some(parsed) = process_record(
+                            rec,
+                            next_record_no,
+                            boot.bytes_per_sector as usize,
+                            opts.include_existing,
+                        ) {
                             if let Some(d) = parsed.dir {
                                 dirs.insert(next_record_no, d);
                             }
                             if let Some(e) = parsed.entry {
                                 entries.push(e);
                             }
-                            if let Some((base, seg)) = parsed.ext {
+                            for (base, seg) in parsed.ext {
                                 ext_data.entry(base).or_default().push(seg);
                             }
                         }
@@ -576,32 +746,14 @@ pub fn scan_volume(
                 allocated_size: e.allocated,
             });
             segs.extend(exts.iter().cloned());
-            segs.sort_by_key(|s| s.start_vcn);
-            let mut runs: Vec<DataRun> = Vec::new();
-            let mut covered = 0u64;
-            let mut real = e.size;
-            let mut alloc = e.allocated;
-            for s in &segs {
-                if s.start_vcn != covered {
-                    if s.start_vcn < covered {
-                        continue;
-                    }
-                    break;
-                }
-                for r in &s.runs {
-                    covered += r.clusters;
-                    runs.push(r.clone());
-                }
-                if s.real_size > real {
-                    real = s.real_size;
-                }
-                if s.allocated_size > alloc {
-                    alloc = s.allocated_size;
-                }
-            }
+            let (runs, real, alloc) = merge_data_segments(segs);
             e.runs = runs;
-            e.size = real;
-            e.allocated = alloc;
+            if real > 0 {
+                e.size = real;
+            }
+            if alloc > 0 {
+                e.allocated = alloc;
+            }
         }
     }
 
@@ -667,6 +819,7 @@ pub fn scan_volume(
         raw_listed: raw.listed,
         raw_in_use: raw.in_use,
         raw_truncated: raw.truncated,
+        raw_bad_chunks: raw.bad_chunks,
         truncated: false,
     })
 }
@@ -718,6 +871,7 @@ pub fn append_full_volume_raw(
         listed: 0,
         in_use: carve_res.in_use,
         truncated: carve_res.truncated,
+        bad_chunks: carve_res.bad_chunks,
     };
     for (i, h) in carve_res.hits.iter().enumerate() {
         let state = bitmap.map(|bm| !ntfs::bitmap_bit(bm, h.start / unit));
@@ -744,6 +898,8 @@ pub fn append_full_volume_raw(
             start_vcn: 0,
             data_compressed: false,
             data_encrypted: false,
+            deleted: true,
+            compression_unit: 0,
             clusters_free: state,
             byte_start: Some(h.start),
             byte_len: h.size,

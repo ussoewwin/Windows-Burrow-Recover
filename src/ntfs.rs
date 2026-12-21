@@ -1,6 +1,7 @@
 //! Minimal NTFS on-disk structures needed for deleted file recovery.
 
 pub const ATTR_STANDARD_INFORMATION: u32 = 0x10;
+pub const ATTR_ATTRIBUTE_LIST: u32 = 0x20;
 pub const ATTR_FILE_NAME: u32 = 0x30;
 pub const ATTR_DATA: u32 = 0x80;
 pub const ATTR_END: u32 = 0xFFFF_FFFF;
@@ -170,6 +171,8 @@ pub struct AttrRef<'a> {
     pub real_size: u64,
     /// Starting VCN for non-resident attributes (0 for resident).
     pub start_vcn: u64,
+    /// Compression unit size as a power of 2 clusters (typically 4 -> 16 clusters).
+    pub compression_unit: u8,
 }
 
 pub fn iter_attributes<'a>(rec: &'a [u8], first_attr: usize, used_size: usize) -> Vec<AttrRef<'a>> {
@@ -199,6 +202,9 @@ pub fn iter_attributes<'a>(rec: &'a [u8], first_attr: usize, used_size: usize) -
             String::new()
         };
         let attr = if non_resident == 0 {
+            if len < 22 || pos.saturating_add(22) > end {
+                break;
+            }
             let vlen =
                 u32::from_le_bytes([rec[pos + 16], rec[pos + 17], rec[pos + 18], rec[pos + 19]])
                     as usize;
@@ -218,21 +224,36 @@ pub fn iter_attributes<'a>(rec: &'a [u8], first_attr: usize, used_size: usize) -
                 allocated_size: vlen as u64,
                 real_size: vlen as u64,
                 start_vcn: 0,
+                compression_unit: 0,
             }
         } else {
+            if len < 40 || pos.saturating_add(40) > end {
+                break;
+            }
+            let start_vcn =
+                u64::from_le_bytes(rec[pos + 16..pos + 24].try_into().unwrap_or([0; 8]));
             let run_off = u16::from_le_bytes([rec[pos + 32], rec[pos + 33]]) as usize;
-            let allocated = u64::from_le_bytes(
-                rec[pos + 40..pos + 48].try_into().unwrap_or([0; 8]),
-            );
-            let real =
-                u64::from_le_bytes(rec[pos + 48..pos + 56].try_into().unwrap_or([0; 8]));
+            let compression_unit = rec[pos + 34];
+            let (allocated, real) = if start_vcn == 0
+                && len >= 56
+                && pos.saturating_add(56) <= end
+                && run_off >= 56
+            {
+                let a = u64::from_le_bytes(
+                    rec[pos + 40..pos + 48].try_into().unwrap_or([0; 8]),
+                );
+                let r = u64::from_le_bytes(
+                    rec[pos + 48..pos + 56].try_into().unwrap_or([0; 8]),
+                );
+                (a, r)
+            } else {
+                (0, 0)
+            };
             let runlist = if run_off < len {
                 &rec[pos + run_off..pos + len]
             } else {
                 &rec[pos + len..pos + len]
             };
-            let start_vcn =
-                u64::from_le_bytes(rec[pos + 16..pos + 24].try_into().unwrap_or([0; 8]));
             AttrRef {
                 attr_type: t,
                 resident: false,
@@ -243,6 +264,7 @@ pub fn iter_attributes<'a>(rec: &'a [u8], first_attr: usize, used_size: usize) -
                 allocated_size: allocated,
                 real_size: real,
                 start_vcn,
+                compression_unit,
             }
         };
         out.push(attr);
@@ -358,6 +380,152 @@ pub fn parse_runlist(data: &[u8]) -> Vec<DataRun> {
         }
     }
     runs
+}
+
+#[derive(Clone, Debug)]
+pub struct StandardInfo {
+    pub created: u64,
+    pub modified: u64,
+    pub mft_modified: u64,
+    pub accessed: u64,
+    pub flags: u32,
+}
+
+pub fn parse_standard_info(v: &[u8]) -> Option<StandardInfo> {
+    if v.len() < 36 {
+        return None;
+    }
+    Some(StandardInfo {
+        created: u64::from_le_bytes(v[0x00..0x08].try_into().ok()?),
+        modified: u64::from_le_bytes(v[0x08..0x10].try_into().ok()?),
+        mft_modified: u64::from_le_bytes(v[0x10..0x18].try_into().ok()?),
+        accessed: u64::from_le_bytes(v[0x18..0x20].try_into().ok()?),
+        flags: u32::from_le_bytes(v[0x20..0x24].try_into().ok()?),
+    })
+}
+
+#[derive(Clone, Debug)]
+pub struct AttrListEntry {
+    pub attr_type: u32,
+    pub start_vcn: u64,
+    pub record_no: u64,
+    pub name: String,
+}
+
+/// Parse an NTFS `$ATTRIBUTE_LIST` stream.
+pub fn parse_attribute_list(data: &[u8]) -> Vec<AttrListEntry> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 26 <= data.len() {
+        let attr_type = u32::from_le_bytes([
+            data[pos],
+            data[pos + 1],
+            data[pos + 2],
+            data[pos + 3],
+        ]);
+        let rec_len = u16::from_le_bytes([data[pos + 4], data[pos + 5]]) as usize;
+        if attr_type == 0 || rec_len < 26 || pos.saturating_add(rec_len) > data.len() {
+            break;
+        }
+        let name_len = data[pos + 6] as usize;
+        let name_off = data[pos + 7] as usize;
+        let start_vcn = u64::from_le_bytes(data[pos + 8..pos + 16].try_into().unwrap_or([0; 8]));
+        let mft_ref = u64::from_le_bytes(data[pos + 16..pos + 24].try_into().unwrap_or([0; 8]));
+        let record_no = mft_ref & 0x0000_FFFF_FFFF_FFFF;
+        let name = if name_len > 0 && name_off.saturating_add(name_len * 2) <= rec_len {
+            decode_utf16(&data[pos + name_off..pos + name_off + name_len * 2])
+        } else {
+            String::new()
+        };
+        out.push(AttrListEntry {
+            attr_type,
+            start_vcn,
+            record_no,
+            name,
+        });
+        pos += rec_len;
+    }
+    out
+}
+
+/// Decompress an NTFS LZNT1 compressed buffer (MS-XCA 2.5).
+pub fn decompress_lznt1(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
+    let mut out: Vec<u8> = Vec::with_capacity(expected_len);
+    let mut pos = 0usize;
+    while pos + 2 <= src.len() && out.len() < expected_len {
+        let header = u16::from_le_bytes([src[pos], src[pos + 1]]);
+        pos += 2;
+        if header == 0 {
+            break;
+        }
+        let chunk_len = ((header & 0x0FFF) as usize) + 1;
+        let is_compressed = (header & 0x8000) != 0;
+        let chunk_end = pos.saturating_add(chunk_len);
+        if chunk_end > src.len() {
+            return Err("LZNT1 チャンクがデータ末尾を超えています".to_string());
+        }
+        if !is_compressed {
+            let take = chunk_len.min(expected_len - out.len());
+            out.extend_from_slice(&src[pos..pos + take]);
+            pos = chunk_end;
+            continue;
+        }
+        let chunk_out_start = out.len();
+        while pos < chunk_end && out.len() < expected_len {
+            let flags = src[pos];
+            pos += 1;
+            for bit in 0..8u8 {
+                if pos >= chunk_end || out.len() >= expected_len {
+                    break;
+                }
+                if (flags & (1 << bit)) == 0 {
+                    out.push(src[pos]);
+                    pos += 1;
+                } else {
+                    if pos + 2 > chunk_end {
+                        return Err("LZNT1 トークンが途中で終了しています".to_string());
+                    }
+                    let token = u16::from_le_bytes([src[pos], src[pos + 1]]);
+                    pos += 2;
+                    let rel = out.len() - chunk_out_start;
+                    let mut disp_bits = 4u32;
+                    let mut i = rel.saturating_sub(1);
+                    while i >= 0x10 {
+                        disp_bits += 1;
+                        i >>= 1;
+                    }
+                    if disp_bits > 12 {
+                        disp_bits = 12;
+                    }
+                    let len_bits = 16 - disp_bits;
+                    let len_mask = (1u16 << len_bits) - 1;
+                    let length = ((token & len_mask) as usize) + 3;
+                    let disp = ((token >> len_bits) as usize) + 1;
+                    if disp > out.len() - chunk_out_start {
+                        return Err("LZNT1 参照オフセットが範囲外です".to_string());
+                    }
+                    for _ in 0..length {
+                        if out.len() >= expected_len {
+                            break;
+                        }
+                        let b = out[out.len() - disp];
+                        out.push(b);
+                    }
+                }
+            }
+        }
+        // Pad partially decoded compressed chunk to 4096 bytes if more chunks follow.
+        let produced = out.len() - chunk_out_start;
+        if produced < 4096 && pos < src.len() && out.len() < expected_len {
+            let pad = (4096 - produced).min(expected_len - out.len());
+            out.resize(out.len() + pad, 0);
+        }
+        pos = chunk_end;
+    }
+    if out.len() < expected_len {
+        out.resize(expected_len, 0);
+    }
+    Ok(out)
 }
 
 pub fn bitmap_bit(bitmap: &[u8], cluster: u64) -> bool {

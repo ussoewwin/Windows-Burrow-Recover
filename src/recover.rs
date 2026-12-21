@@ -12,10 +12,35 @@
 
 use std::fs::File;
 use std::io::Write;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use windows_sys::Win32::Foundation::FILETIME;
+use windows_sys::Win32::Storage::FileSystem::SetFileTime;
+
+use crate::ntfs::{decompress_lznt1, DataRun};
 use crate::scan::{MftEntry, CANCELLED};
+
+/// Apply original NTFS/FAT/Ext timestamps (100 ns ticks since 1601) to a recovered file.
+fn set_file_timestamps(file: &File, created: u64, modified: u64, accessed: u64) {
+    if created == 0 && modified == 0 && accessed == 0 {
+        return;
+    }
+    let to_ft = |v: u64| FILETIME {
+        dwLowDateTime: (v & 0xFFFF_FFFF) as u32,
+        dwHighDateTime: (v >> 32) as u32,
+    };
+    let c_ft = to_ft(created);
+    let a_ft = to_ft(accessed);
+    let m_ft = to_ft(modified);
+    let p_c = if created != 0 { &c_ft as *const FILETIME } else { std::ptr::null() };
+    let p_a = if accessed != 0 { &a_ft as *const FILETIME } else { std::ptr::null() };
+    let p_m = if modified != 0 { &m_ft as *const FILETIME } else { std::ptr::null() };
+    unsafe {
+        let _ = SetFileTime(file.as_raw_handle() as _, p_c, p_a, p_m);
+    }
+}
 
 pub struct RecoverProgress {
     pub done: usize,
@@ -411,15 +436,24 @@ fn recover_byte_range(
             }
         }
         let mut off = 0usize;
-        while off + cs as usize <= n {
-            let blk = &buf[off..off + cs as usize];
+        let csz = cs as usize;
+        while off + csz <= n {
+            let blk = &buf[off..off + csz];
             clusters_total += 1;
             match classify_cluster(blk) {
                 0 => clusters_data += 1,
                 1 => clusters_ff += 1,
                 _ => clusters_zero += 1,
             }
-            off += cs as usize;
+            off += csz;
+        }
+        if off < n {
+            clusters_total += 1;
+            match classify_cluster(&buf[off..n]) {
+                0 => clusters_data += 1,
+                1 => clusters_ff += 1,
+                _ => clusters_zero += 1,
+            }
         }
         f.write_all(&buf)
             .map_err(|err| format!("書き込みエラー: {}", err))?;
@@ -497,23 +531,38 @@ pub fn recover_entries(
 
         if e.resident {
             let n = (e.size as usize).min(e.resident_data.len());
-            match std::fs::write(&dest, &e.resident_data[..n]) {
-                Ok(()) => report.files.push(RecoveredFile {
-                    name: base_name,
-                    path: dest.to_string_lossy().to_string(),
-                    size: n as u64,
-                    resident: true,
-                    clusters_total: 0,
-                    clusters_data: 0,
-                    clusters_ff: 0,
-                    clusters_zero: 0,
-                    bad_chunks: 0,
-                    alt_reads: 0,
-                    alt_path: None,
-                }),
-                Err(err) => report
-                    .errors
-                    .push((e.name.clone(), format!("{}: {}", dest.display(), err))),
+            let guard = OverwriteGuard::begin(&dest);
+            let res = (|| -> Result<(), String> {
+                let mut f = File::create(&dest)
+                    .map_err(|err| format!("{}: {}", dest.display(), err))?;
+                f.write_all(&e.resident_data[..n])
+                    .map_err(|err| format!("{}: {}", dest.display(), err))?;
+                f.flush()
+                    .map_err(|err| format!("{}: {}", dest.display(), err))?;
+                set_file_timestamps(&f, e.created, e.modified, e.accessed);
+                Ok(())
+            })();
+            match res {
+                Ok(()) => {
+                    report.files.push(RecoveredFile {
+                        name: base_name,
+                        path: dest.to_string_lossy().to_string(),
+                        size: n as u64,
+                        resident: true,
+                        clusters_total: 0,
+                        clusters_data: 0,
+                        clusters_ff: 0,
+                        clusters_zero: 0,
+                        bad_chunks: 0,
+                        alt_reads: 0,
+                        alt_path: None,
+                    });
+                    guard.keep();
+                }
+                Err(err) => {
+                    guard.abort();
+                    report.errors.push((e.name.clone(), err));
+                }
             }
             continue;
         }
@@ -561,98 +610,103 @@ pub fn recover_entries(
         }
 
         let guard = OverwriteGuard::begin(&dest);
-        let res: Result<RecoveredFile, String> = (|| {
-            let mut f = File::create(&dest)
-                .map_err(|err| format!("{}: {}", dest.display(), err))?;
-            let mut remaining = e.size;
-            let mut clusters_total = 0u64;
-            let mut clusters_data = 0u64;
-            let mut clusters_ff = 0u64;
-            let mut clusters_zero = 0u64;
-            let mut bad_chunks = 0u64;
-            let mut alt_reads = 0u64;
-            let mut alt_path: Option<String> = None;
+        let res: Result<RecoveredFile, String> = if e.data_compressed && !e.resident {
+            recover_compressed_runs(&vol, &dest, &base_name, e, cs, opts.bad_fill, cancel)
+        } else {
+            (|| {
+                let mut f = File::create(&dest)
+                    .map_err(|err| format!("{}: {}", dest.display(), err))?;
+                let mut remaining = e.size;
+                let mut clusters_total = 0u64;
+                let mut clusters_data = 0u64;
+                let mut clusters_ff = 0u64;
+                let mut clusters_zero = 0u64;
+                let mut bad_chunks = 0u64;
+                let mut alt_reads = 0u64;
+                let mut alt_path: Option<String> = None;
 
-            'outer: for run in &e.runs {
-                let mut done_c: u64 = 0;
-                while done_c < run.clusters {
-                    if cancel.load(Ordering::Relaxed) {
-                        return Err(CANCELLED.to_string());
-                    }
-                    let n_c = chunk_clusters.min(run.clusters - done_c);
-                    let bytes = n_c.saturating_mul(cs);
-                    let mut buf = vec![0u8; bytes as usize];
-                    if let Some(lcn) = run.lcn {
-                        let off = lcn
-                            .checked_add(done_c)
-                            .and_then(|v| v.checked_mul(cs))
-                            .ok_or_else(|| "オフセットが範囲外です".to_string())?;
-                        let mut ok = false;
-                        for _ in 0..3 {
-                            if vol.read_exact_at(off, &mut buf).is_ok() {
-                                ok = true;
-                                break;
-                            }
+                'outer: for run in &e.runs {
+                    let mut done_c: u64 = 0;
+                    while done_c < run.clusters {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err(CANCELLED.to_string());
                         }
-                        if ok {
-                            if let Some(name) = vol.try_alternates(off, &mut buf, cs as usize) {
-                                alt_reads += 1;
-                                alt_path = Some(name);
+                        let n_c = chunk_clusters.min(run.clusters - done_c);
+                        let bytes = n_c.saturating_mul(cs);
+                        let mut buf = vec![0u8; bytes as usize];
+                        if let Some(lcn) = run.lcn {
+                            let off = lcn
+                                .checked_add(done_c)
+                                .and_then(|v| v.checked_mul(cs))
+                                .ok_or_else(|| "オフセットが範囲外です".to_string())?;
+                            let mut ok = false;
+                            for _ in 0..3 {
+                                if vol.read_exact_at(off, &mut buf).is_ok() {
+                                    ok = true;
+                                    break;
+                                }
                             }
-                        } else {
-                            for b in buf.iter_mut() {
-                                *b = opts.bad_fill;
-                            }
-                            if let Some(name) = vol.try_alternates(off, &mut buf, cs as usize) {
-                                alt_reads += 1;
-                                alt_path = Some(name);
+                            if ok {
+                                if let Some(name) = vol.try_alternates(off, &mut buf, cs as usize) {
+                                    alt_reads += 1;
+                                    alt_path = Some(name);
+                                }
                             } else {
-                                bad_chunks += 1;
+                                for b in buf.iter_mut() {
+                                    *b = opts.bad_fill;
+                                }
+                                if let Some(name) = vol.try_alternates(off, &mut buf, cs as usize) {
+                                    alt_reads += 1;
+                                    alt_path = Some(name);
+                                } else {
+                                    bad_chunks += 1;
+                                }
                             }
                         }
-                    }
-                    let valid_clusters = if remaining < bytes {
-                        (remaining + cs - 1) / cs
-                    } else {
-                        n_c
-                    };
-                    for i in 0..valid_clusters as usize {
-                        let blk = &buf[i * cs as usize..(i + 1) * cs as usize];
-                        clusters_total += 1;
-                        match classify_cluster(blk) {
-                            0 => clusters_data += 1,
-                            1 => clusters_ff += 1,
-                            _ => clusters_zero += 1,
+                        let valid_clusters = if remaining < bytes {
+                            (remaining + cs - 1) / cs
+                        } else {
+                            n_c
+                        };
+                        for i in 0..valid_clusters as usize {
+                            let blk = &buf[i * cs as usize..(i + 1) * cs as usize];
+                            clusters_total += 1;
+                            match classify_cluster(blk) {
+                                0 => clusters_data += 1,
+                                1 => clusters_ff += 1,
+                                _ => clusters_zero += 1,
+                            }
                         }
-                    }
-                    let to_write = remaining.min(bytes) as usize;
-                    if to_write > 0 {
-                        f.write_all(&buf[..to_write])
-                            .map_err(|err| format!("書き込みエラー: {}", err))?;
-                        remaining -= to_write as u64;
-                    }
-                    done_c += n_c;
-                    if remaining == 0 {
-                        break 'outer;
+                        let to_write = remaining.min(bytes) as usize;
+                        if to_write > 0 {
+                            f.write_all(&buf[..to_write])
+                                .map_err(|err| format!("書き込みエラー: {}", err))?;
+                            remaining -= to_write as u64;
+                        }
+                        done_c += n_c;
+                        if remaining == 0 {
+                            break 'outer;
+                        }
                     }
                 }
-            }
-            f.flush()
-                .map_err(|err| format!("書き込みエラー: {}", err))?;
-            Ok(RecoveredFile {
-                name: base_name.clone(),
-                path: dest.to_string_lossy().to_string(),
-                size: e.size,
-                resident: false,
-                clusters_total,
-                clusters_data,
-                clusters_ff,
-                clusters_zero,
-                bad_chunks,
-                alt_reads,
-                alt_path,
-            })
-        })();
+                f.flush()
+                    .map_err(|err| format!("書き込みエラー: {}", err))?;
+                set_file_timestamps(&f, e.created, e.modified, e.accessed);
+                Ok(RecoveredFile {
+                    name: base_name.clone(),
+                    path: dest.to_string_lossy().to_string(),
+                    size: e.size,
+                    resident: false,
+                    clusters_total,
+                    clusters_data,
+                    clusters_ff,
+                    clusters_zero,
+                    bad_chunks,
+                    alt_reads,
+                    alt_path,
+                })
+            })()
+        };
 
         match res {
             Ok(rf) => {
@@ -679,6 +733,191 @@ pub fn recover_entries(
         current: String::new(),
     });
     Ok(report)
+}
+
+/// Recover an NTFS compressed file (LZNT1) compression-unit by compression-unit.
+fn recover_compressed_runs(
+    vol: &crate::volume::Volume,
+    dest: &Path,
+    base_name: &str,
+    e: &MftEntry,
+    cs: u64,
+    bad_fill: u8,
+    cancel: &AtomicBool,
+) -> Result<RecoveredFile, String> {
+    let cu_shift = if e.compression_unit == 0 {
+        4u8
+    } else {
+        e.compression_unit.min(10)
+    };
+    let cu_clusters = 1u64 << cu_shift;
+    let cu_bytes = cu_clusters.saturating_mul(cs) as usize;
+
+    // Expand runs lazily in compression-unit slices.
+    struct RunCursor<'a> {
+        runs: &'a [DataRun],
+        idx: usize,
+        in_run: u64,
+    }
+    impl<'a> RunCursor<'a> {
+        fn next_cluster(&mut self) -> Option<Option<u64>> {
+            while self.idx < self.runs.len() {
+                let r = &self.runs[self.idx];
+                if self.in_run < r.clusters {
+                    let lcn = r.lcn.map(|base| base.saturating_add(self.in_run));
+                    self.in_run += 1;
+                    return Some(lcn);
+                }
+                self.idx += 1;
+                self.in_run = 0;
+            }
+            None
+        }
+    }
+
+    let mut f = File::create(dest).map_err(|err| format!("{}: {}", dest.display(), err))?;
+    let mut cur = RunCursor {
+        runs: &e.runs,
+        idx: 0,
+        in_run: 0,
+    };
+    let mut remaining = e.size;
+    let mut clusters_total = 0u64;
+    let mut clusters_data = 0u64;
+    let mut clusters_ff = 0u64;
+    let mut clusters_zero = 0u64;
+    let mut bad_chunks = 0u64;
+    let mut alt_reads = 0u64;
+    let mut alt_path: Option<String> = None;
+
+    while remaining > 0 {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED.to_string());
+        }
+        let mut unit: Vec<Option<u64>> = Vec::with_capacity(cu_clusters as usize);
+        for _ in 0..cu_clusters {
+            match cur.next_cluster() {
+                Some(c) => unit.push(c),
+                None => break,
+            }
+        }
+        if unit.is_empty() {
+            break;
+        }
+        let real_count = unit.iter().filter(|c| c.is_some()).count();
+        let out_chunk: Vec<u8> = if real_count == 0 {
+            // All-sparse unit -> zeros.
+            for _ in &unit {
+                clusters_total += 1;
+                clusters_zero += 1;
+            }
+            vec![0u8; unit.len().saturating_mul(cs as usize)]
+        } else if real_count == unit.len() {
+            // All-real unit -> stored uncompressed.
+            let mut raw = Vec::with_capacity(unit.len().saturating_mul(cs as usize));
+            let mut blk = vec![0u8; cs as usize];
+            for lcn_opt in &unit {
+                let off = lcn_opt.unwrap().saturating_mul(cs);
+                let mut ok = false;
+                for _ in 0..3 {
+                    if vol.read_exact_at(off, &mut blk).is_ok() {
+                        ok = true;
+                        break;
+                    }
+                }
+                if ok {
+                    if let Some(name) = vol.try_alternates(off, &mut blk, cs as usize) {
+                        alt_reads += 1;
+                        alt_path = Some(name);
+                    }
+                } else {
+                    blk.fill(bad_fill);
+                    if let Some(name) = vol.try_alternates(off, &mut blk, cs as usize) {
+                        alt_reads += 1;
+                        alt_path = Some(name);
+                    } else {
+                        bad_chunks += 1;
+                    }
+                }
+                clusters_total += 1;
+                match classify_cluster(&blk) {
+                    0 => clusters_data += 1,
+                    1 => clusters_ff += 1,
+                    _ => clusters_zero += 1,
+                }
+                raw.extend_from_slice(&blk);
+            }
+            raw
+        } else {
+            // Compressed unit: real clusters followed by sparse tail.
+            let mut raw = Vec::with_capacity(real_count.saturating_mul(cs as usize));
+            let mut blk = vec![0u8; cs as usize];
+            for lcn_opt in &unit {
+                if let Some(lcn) = lcn_opt {
+                    let off = lcn.saturating_mul(cs);
+                    let mut ok = false;
+                    for _ in 0..3 {
+                        if vol.read_exact_at(off, &mut blk).is_ok() {
+                            ok = true;
+                            break;
+                        }
+                    }
+                    if ok {
+                        if let Some(name) = vol.try_alternates(off, &mut blk, cs as usize) {
+                            alt_reads += 1;
+                            alt_path = Some(name);
+                        }
+                    } else {
+                        blk.fill(bad_fill);
+                        if let Some(name) = vol.try_alternates(off, &mut blk, cs as usize) {
+                            alt_reads += 1;
+                            alt_path = Some(name);
+                        } else {
+                            bad_chunks += 1;
+                        }
+                    }
+                    clusters_total += 1;
+                    match classify_cluster(&blk) {
+                        0 => clusters_data += 1,
+                        1 => clusters_ff += 1,
+                        _ => clusters_zero += 1,
+                    }
+                    raw.extend_from_slice(&blk);
+                }
+            }
+            let expected = (unit.len().saturating_mul(cs as usize)).min(cu_bytes);
+            match decompress_lznt1(&raw, expected) {
+                Ok(dec) => dec,
+                Err(_) => {
+                    raw.resize(expected, 0);
+                    raw
+                }
+            }
+        };
+
+        let to_write = remaining.min(out_chunk.len() as u64) as usize;
+        if to_write > 0 {
+            f.write_all(&out_chunk[..to_write])
+                .map_err(|err| format!("書き込みエラー: {}", err))?;
+            remaining -= to_write as u64;
+        }
+    }
+    f.flush()
+        .map_err(|err| format!("書き込みエラー: {}", err))?;
+    set_file_timestamps(&f, e.created, e.modified, e.accessed);
+    Ok(RecoveredFile {
+        name: base_name.to_string(),
+        path: dest.to_string_lossy().to_string(),
+        size: e.size,
+        resident: false,
+        clusters_total,
+        clusters_data,
+        clusters_ff,
+        clusters_zero,
+        bad_chunks,
+        alt_reads,
+        alt_path,
+    })
 }
 
 #[cfg(test)]

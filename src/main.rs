@@ -47,6 +47,7 @@ fn run_probe(args: &[String]) -> i32 {
     let cancel = AtomicBool::new(false);
     let opts = ScanOptions {
         check_bitmap: true,
+        include_existing: false,
     };
     let last_report = std::cell::Cell::new(0u64);
     let res = scan::scan_volume(&vol, &opts, &cancel, &|p| {
@@ -271,7 +272,10 @@ fn run_full_scan(args: &[String]) -> i32 {
         }
     };
     let cancel = AtomicBool::new(false);
-    let opts = ScanOptions { check_bitmap: true };
+    let opts = ScanOptions {
+        check_bitmap: true,
+        include_existing: false,
+    };
     let t0 = Instant::now();
     let last = Cell::new(Instant::now());
     let res = scan::scan_volume(&vol_path, &opts, &cancel, &|p| {

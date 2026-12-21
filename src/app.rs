@@ -86,7 +86,7 @@ enum SortKey {
 
 enum Msg {
     ScanProg(ScanProgress),
-    ScanDone(Result<ScanResult, String>),
+    ScanDone(String, Result<ScanResult, String>),
     RecoverProg(RecoverProgress),
     RecoverDone(Result<RecoverReport, String>),
     CarveProg(carve::CarveProgress),
@@ -98,6 +98,14 @@ enum Msg {
     ImageDone(Result<(String, image::ImageReport), String>),
     PartProg(partition::PartitionProgress),
     PartDone(Result<partition::PartitionScan, String>),
+    PreviewDone(Result<PreviewLoaded, String>),
+}
+
+struct PreviewLoaded {
+    title: String,
+    pv: preview::PreviewData,
+    decoded: Option<(usize, usize, Vec<u8>)>,
+    image_err: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -126,8 +134,11 @@ pub struct App {
 
     is_admin: bool,
     drives: Vec<DriveInfo>,
+    physical_drives: Vec<winutil::PhysicalDriveInfo>,
     shadows: Vec<ShadowCopy>,
     volume_path: String,
+    scanned_volume_path: String,
+    include_existing: bool,
 
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -186,6 +197,8 @@ pub struct App {
     // ---- preview / hex viewer
     preview: Option<PreviewState>,
     preview_mode: PreviewMode,
+    preview_loading: bool,
+    pending_preview_image: Option<(usize, usize, Vec<u8>)>,
 
     // ---- custom file types
     custom_types_count: usize,
@@ -495,6 +508,11 @@ impl App {
         let lang = cfg.get("Language").map(|s| lang_index(s)).unwrap_or(0);
         let is_admin = winutil::is_admin();
         let drives = winutil::enumerate_fixed_drives();
+        let physical_drives = if is_admin {
+            winutil::enumerate_physical_drives()
+        } else {
+            Vec::new()
+        };
         let shadows = if is_admin {
             winutil::list_shadow_copies()
         } else {
@@ -504,6 +522,10 @@ impl App {
             .first()
             .map(|d| format!(r"\\.\{}", d.letter))
             .unwrap_or_default();
+        let include_existing = cfg
+            .get("IncludeExisting")
+            .map(|s| s.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
         let out_dir = cfg
             .get("OutDir")
             .cloned()
@@ -562,8 +584,11 @@ impl App {
             logo_texture,
             is_admin,
             drives,
+            physical_drives,
             shadows,
-            volume_path,
+            volume_path: volume_path.clone(),
+            scanned_volume_path: volume_path,
+            include_existing,
             tx,
             rx,
             status_text: String::new(),
@@ -608,6 +633,8 @@ impl App {
             rc_bad_fill,
             preview: None,
             preview_mode: PreviewMode::Hex,
+            preview_loading: false,
+            pending_preview_image: None,
             custom_types_count: 0,
             imaging: false,
             image_cancel: Arc::new(AtomicBool::new(false)),
@@ -661,6 +688,7 @@ impl App {
             format!("SkipBadFiles={}", self.rc_skip_bad),
             format!("BadFill={}", if self.rc_bad_fill == 0xFF { "FF" } else { "00" }),
             format!("ImageOut={}", self.image_out),
+            format!("IncludeExisting={}", self.include_existing),
         ];
         settings::save(&lines);
     }
@@ -689,23 +717,37 @@ impl App {
 
     fn source_items(&self) -> Vec<(String, String)> {
         let mut items: Vec<(String, String)> = Vec::new();
+        let no_label = t(self.lang, "NoLabel");
         for d in &self.drives {
             let label = if d.label.is_empty() {
-                "(ラベルなし)"
+                no_label
             } else {
                 d.label.as_str()
             };
             let fs = if d.fs.is_empty() { "?" } else { d.fs.as_str() };
-            items.push((
-                format!(
-                    "{}  {}  [{}]  {} / {}",
-                    d.letter,
-                    label,
-                    fs,
-                    fmt_size(d.total.saturating_sub(d.free)),
+            let tag = if d.removable { "[USB] " } else { "" };
+            let size_info = if d.total > 0 {
+                if d.fs == "RAW" {
                     fmt_size(d.total)
-                ),
+                } else {
+                    format!(
+                        "{} / {}",
+                        fmt_size(d.total.saturating_sub(d.free)),
+                        fmt_size(d.total)
+                    )
+                }
+            } else {
+                "?".to_string()
+            };
+            items.push((
+                format!("{}{}  {}  [{}]  {}", tag, d.letter, label, fs, size_info),
                 format!(r"\\.\{}", d.letter),
+            ));
+        }
+        for pd in &self.physical_drives {
+            items.push((
+                format!("[Disk] PhysicalDrive{}  [{}]", pd.index, fmt_size(pd.size)),
+                pd.device.clone(),
             ));
         }
         for s in &self.shadows {
@@ -727,6 +769,11 @@ impl App {
 
     fn refresh_sources(&mut self) {
         self.drives = winutil::enumerate_fixed_drives();
+        self.physical_drives = if self.is_admin {
+            winutil::enumerate_physical_drives()
+        } else {
+            Vec::new()
+        };
         self.shadows = if self.is_admin {
             winutil::list_shadow_copies()
         } else {
@@ -771,9 +818,10 @@ impl App {
             return;
         }
         if self.volume_path.trim().is_empty() {
-            self.log(t(self.lang, "LogNoOutDir"));
+            self.log(t(self.lang, "LogNoTarget"));
             return;
         }
+        self.save_settings();
         self.scanning = true;
         self.scan_error = None;
         self.prog_frac = 0.0;
@@ -781,7 +829,10 @@ impl App {
         self.status_text = self.prog_text.clone();
         self.scan_cancel = Arc::new(AtomicBool::new(false));
         let path = self.volume_path.clone();
-        let opts = ScanOptions { check_bitmap: true };
+        let opts = ScanOptions {
+            check_bitmap: true,
+            include_existing: self.include_existing,
+        };
         let cancel = self.scan_cancel.clone();
         let tx = self.tx.clone();
         let msg = tf(self.lang, "LogScanStart", &[Arg::from(path.as_str())]);
@@ -792,7 +843,7 @@ impl App {
                 let _ = tx2.send(Msg::ScanProg(p));
             };
             let res = scan::scan_volume(&path, &opts, &cancel, &progress);
-            let _ = tx.send(Msg::ScanDone(res));
+            let _ = tx.send(Msg::ScanDone(path, res));
         });
     }
 
@@ -838,7 +889,11 @@ impl App {
         self.prog_frac = 0.0;
         self.prog_text = t(self.lang, "ProgRecoverStart").to_string();
         self.status_text = self.prog_text.clone();
-        let path = self.volume_path.clone();
+        let path = if !self.scanned_volume_path.trim().is_empty() {
+            self.scanned_volume_path.clone()
+        } else {
+            self.volume_path.clone()
+        };
         let cancel = self.recover_cancel.clone();
         let tx = self.tx.clone();
         let preserve_tree = self.preserve_tree;
@@ -868,7 +923,7 @@ impl App {
             return;
         }
         if self.volume_path.trim().is_empty() {
-            self.log(t(self.lang, "LogNoOutDir"));
+            self.log(t(self.lang, "LogNoTarget"));
             return;
         }
         self.save_settings();
@@ -1132,12 +1187,13 @@ impl App {
             &[Arg::from(path.as_str()), Arg::from(out.as_str())],
         ));
         let out_path = PathBuf::from(&out);
+        let bad_fill = self.rc_bad_fill;
         thread::spawn(move || {
             let tx2 = tx.clone();
             let progress = move |p: image::ImageProgress| {
                 let _ = tx2.send(Msg::ImageProg(p));
             };
-            let res = image::create_image(&path, &out_path, None, &cancel, &progress)
+            let res = image::create_image(&path, &out_path, None, bad_fill, &cancel, &progress)
                 .map(|r| (out_path.to_string_lossy().to_string(), r));
             let _ = tx.send(Msg::ImageDone(res));
         });
@@ -1148,7 +1204,7 @@ impl App {
             return;
         }
         if self.volume_path.trim().is_empty() {
-            self.log(t(self.lang, "LogNoOutDir").to_string());
+            self.log(t(self.lang, "LogNoTarget").to_string());
             return;
         }
         let path = self.volume_path.clone();
@@ -1173,56 +1229,49 @@ impl App {
         });
     }
 
-    fn open_preview(&mut self, ctx: &egui::Context) {
+    fn open_preview(&mut self, _ctx: &egui::Context) {
         let Some(idx) = self.detail else { return };
         let Some(e) = self.entries.get(idx).cloned() else { return };
         if e.is_dir {
             return;
         }
-        match preview::read_preview(&self.volume_path, &e, preview::PREVIEW_MAX) {
-            Ok(pv) => {
-                let mut image = None;
-                let mut image_err = None;
-                let mut dims = (0usize, 0usize);
-                let lower = e.name.to_ascii_lowercase();
-                let is_img = lower.ends_with(".png")
-                    || lower.ends_with(".jpg")
-                    || lower.ends_with(".jpeg")
-                    || lower.ends_with(".bmp")
-                    || lower.ends_with(".gif");
-                if is_img {
-                    match preview::decode_image(&pv.bytes) {
-                        Ok((w, h, rgba)) => {
-                            dims = (w, h);
-                            let ci = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
-                            image = Some(ctx.load_texture(
-                                "burrow_preview_image",
-                                ci,
-                                egui::TextureOptions::LINEAR,
-                            ));
-                        }
-                        Err(err) => image_err = Some(err),
-                    }
-                }
-                self.preview = Some(PreviewState {
-                    title: if e.full_path.is_empty() {
-                        e.name.clone()
-                    } else {
-                        e.full_path.clone()
-                    },
-                    data: pv.bytes,
-                    total_size: pv.total_size,
-                    truncated: pv.truncated,
-                    clusters: pv.clusters,
-                    cluster_size: pv.cluster_size,
-                    image,
-                    image_err,
-                    image_dims: dims,
-                    open: true,
-                });
-            }
-            Err(err) => self.log(tf(self.lang, "LogPreviewFailed", &[Arg::from(err.as_str())])),
+        let path = if !self.scanned_volume_path.trim().is_empty() {
+            self.scanned_volume_path.clone()
+        } else {
+            self.volume_path.clone()
+        };
+        self.spawn_preview(path, e);
+    }
+
+    fn spawn_preview(&mut self, volume_path: String, e: MftEntry) {
+        if self.preview_loading {
+            return;
         }
+        let lower = e.name.to_ascii_lowercase();
+        let is_img = lower.ends_with(".png")
+            || lower.ends_with(".jpg")
+            || lower.ends_with(".jpeg")
+            || lower.ends_with(".bmp")
+            || lower.ends_with(".gif");
+        let title = if e.full_path.is_empty() {
+            e.name.clone()
+        } else {
+            e.full_path.clone()
+        };
+        self.preview_loading = true;
+        self.status_text = t(self.lang, "PreviewLoading").to_string();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = preview::load_preview_entry(&volume_path, &e, is_img).map(
+                |(pv, decoded, image_err)| PreviewLoaded {
+                    title,
+                    pv,
+                    decoded,
+                    image_err,
+                },
+            );
+            let _ = tx.send(Msg::PreviewDone(res));
+        });
     }
 
     /// Save a recovery list (record_no, size, path) for the checked entries,
@@ -1396,7 +1445,7 @@ impl App {
                     0.0
                 };
             }
-            Msg::ScanDone(res) => {
+            Msg::ScanDone(req_path, res) => {
                 self.scanning = false;
                 self.prog_frac = 0.0;
                 match res {
@@ -1411,6 +1460,7 @@ impl App {
                             raw_listed,
                             raw_in_use,
                             raw_truncated,
+                            raw_bad_chunks,
                             truncated,
                         } = sr;
                         let resident =
@@ -1436,6 +1486,9 @@ impl App {
                                 Arg::from(raw_in_use),
                             ],
                         ));
+                        if raw_bad_chunks > 0 {
+                            self.log(tf(lang, "LogRawBadChunks", &[Arg::from(raw_bad_chunks)]));
+                        }
                         if raw_truncated {
                             self.log(tf(
                                 lang,
@@ -1446,6 +1499,7 @@ impl App {
                         if truncated {
                             self.log(t(lang, "LogFsTruncated"));
                         }
+                        self.scanned_volume_path = req_path;
                         self.entries = entries;
                         self.checked = vec![false; self.entries.len()];
                         self.total_records = total_records;
@@ -1714,6 +1768,32 @@ impl App {
                     }
                 }
                 self.status_text = t(lang, "FooterReady").to_string();
+            }
+            Msg::PreviewDone(res) => {
+                self.preview_loading = false;
+                self.status_text = t(lang, "FooterReady").to_string();
+                match res {
+                    Ok(loaded) => {
+                        self.preview = Some(PreviewState {
+                            title: loaded.title,
+                            data: loaded.pv.bytes,
+                            total_size: loaded.pv.total_size,
+                            truncated: loaded.pv.truncated,
+                            clusters: loaded.pv.clusters,
+                            cluster_size: loaded.pv.cluster_size,
+                            image: None,
+                            image_err: loaded.image_err,
+                            image_dims: loaded.decoded.as_ref().map(|(w, h, _)| (*w, *h)).unwrap_or((0, 0)),
+                            open: true,
+                        });
+                        if let Some((w, h, rgba)) = loaded.decoded {
+                            self.pending_preview_image = Some((w, h, rgba));
+                        }
+                    }
+                    Err(err) => {
+                        self.log(tf(lang, "LogPreviewFailed", &[Arg::from(err.as_str())]));
+                    }
+                }
             }
         }
     }
@@ -1988,6 +2068,9 @@ impl App {
                         let selected = &self.volume_path == path;
                         if ui.selectable_label(selected, label).clicked() {
                             self.volume_path = path.clone();
+                            if path.contains("HarddiskVolumeShadowCopy") {
+                                self.include_existing = true;
+                            }
                         }
                     }
                 });
@@ -2029,6 +2112,12 @@ impl App {
                 .clicked()
             {
                 self.scan_cancel.store(true, Ordering::Relaxed);
+            }
+            if ui
+                .checkbox(&mut self.include_existing, t(lang, "IncludeExisting"))
+                .changed()
+            {
+                self.save_settings();
             }
             ui.separator();
             ui.label(RichText::new(t(lang, "Filter")).color(C_TEXT2));
@@ -2115,7 +2204,7 @@ impl App {
         if let Some(err) = &self.scan_error {
             ui.label(RichText::new(format!("Error: {}", err)).color(C_RED));
         }
-        if self.scanning && !self.prog_text.is_empty() {
+        if (self.scanning || self.recovering) && !self.prog_text.is_empty() {
             ui.horizontal(|ui| {
                 ui.add(
                     egui::ProgressBar::new(self.prog_frac)
@@ -2232,7 +2321,7 @@ impl App {
         if idx >= self.entries.len() {
             return;
         }
-        let (name, path, size, modified, is_dir, resident, runs_empty, clusters_free, rec_no, raw) = {
+        let (name, path, size, modified, is_dir, resident, runs_empty, clusters_free, rec_no, raw, deleted) = {
             let e = &self.entries[idx];
             (
                 e.name.clone(),
@@ -2245,6 +2334,7 @@ impl App {
                 e.clusters_free,
                 e.record_no,
                 e.byte_start.is_some(),
+                e.deleted,
             )
         };
         let lang = self.lang;
@@ -2310,6 +2400,8 @@ impl App {
                     ui.set_min_size(egui::vec2(COL_STATE, 18.0));
                     let (txt, col) = if is_dir {
                         (t(lang, "StateFolder"), C_TEXT3)
+                    } else if !deleted {
+                        (t(lang, "StateExisting"), C_CYAN)
                     } else if raw {
                         match clusters_free {
                             Some(true) => (t(lang, "StateRawFree"), C_GREEN),
@@ -2436,7 +2528,9 @@ impl App {
                     row(
                         ui,
                         t(lang, "DetailClusters"),
-                        if e.byte_start.is_some() {
+                        if !e.deleted {
+                            t(lang, "StateExisting").to_string()
+                        } else if e.byte_start.is_some() {
                             match e.clusters_free {
                                 Some(true) => t(lang, "StateRawFree").to_string(),
                                 Some(false) => t(lang, "StateRawUsed").to_string(),
@@ -2574,7 +2668,7 @@ impl App {
                 ui.label(RichText::new(t(lang, "SameVolumeWarn")).color(C_AMBER));
             }
         }
-        if self.carving && !self.prog_text.is_empty() {
+        if (self.carving || self.recovering) && !self.prog_text.is_empty() {
             ui.horizontal(|ui| {
                 ui.add(
                     egui::ProgressBar::new(self.prog_frac)
@@ -2701,11 +2795,10 @@ impl App {
             .max_height(avail_h)
             .auto_shrink([false, false])
             .show_rows(ui, row_h, n, |ui, range| {
+                let mut preview_req: Option<CarveHit> = None;
                 for i in range {
-                    let (kind, start, size, name) = {
-                        let h = &self.carve_hits[i];
-                        (h.kind.clone(), h.start, h.size, h.name.clone())
-                    };
+                    let hit = self.carve_hits[i].clone();
+                    let (kind, start, size, name) = (hit.kind.clone(), hit.start, hit.size, hit.name.clone());
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         ui.allocate_ui_with_layout(
@@ -2751,10 +2844,42 @@ impl App {
                             Layout::left_to_right(egui::Align::Center),
                             |ui| {
                                 ui.set_min_size(egui::vec2(CARVE_COL_NAME, 18.0));
-                                ui.label(RichText::new(clip_str(&name, 44)).color(C_TEXT2));
+                                if ui.selectable_label(false, clip_str(&name, 44)).clicked() {
+                                    preview_req = Some(hit.clone());
+                                }
                             },
                         );
                     });
+                }
+                if let Some(h) = preview_req {
+                    let fake = MftEntry {
+                        record_no: 0,
+                        seq: 0,
+                        is_dir: false,
+                        name: h.name,
+                        namespace: 0,
+                        parent_record: 0,
+                        parent_seq: 0,
+                        full_path: String::new(),
+                        size: h.size,
+                        allocated: h.size,
+                        created: 0,
+                        modified: 0,
+                        accessed: 0,
+                        file_flags: 0,
+                        resident: false,
+                        resident_data: Vec::new(),
+                        runs: Vec::new(),
+                        start_vcn: 0,
+                        data_compressed: false,
+                        data_encrypted: false,
+                        deleted: true,
+                        compression_unit: 0,
+                        clusters_free: None,
+                        byte_start: Some(h.start),
+                        byte_len: h.size,
+                    };
+                    self.spawn_preview(self.volume_path.clone(), fake);
                 }
             });
     }
@@ -2805,6 +2930,7 @@ impl App {
                         .clicked()
                 {
                     self.volume_path = self.image_out.trim().to_string();
+                    self.include_existing = true;
                 }
             });
             if self.imaging && !self.prog_text.is_empty() {
@@ -2857,14 +2983,14 @@ impl App {
 
         let target: Option<String> = self.part_selected.and_then(|i| {
             self.part_hits.get(i).map(|h| {
-                let base = self
-                    .volume_path
-                    .split('@')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                format!("{}@0x{:X}+0x{:X}", base, h.offset, h.size)
+                let base = crate::volume::split_range_syntax(self.volume_path.trim())
+                    .0
+                    .trim();
+                if h.size > 0 {
+                    format!("{}@0x{:X}+0x{:X}", base, h.offset, h.size)
+                } else {
+                    format!("{}@0x{:X}", base, h.offset)
+                }
             })
         });
         if let Some(tgt) = &target {
@@ -2873,6 +2999,7 @@ impl App {
                 .clicked()
             {
                 self.volume_path = tgt.clone();
+                self.include_existing = true;
                 self.log(tf(lang, "LogPartTarget", &[Arg::from(tgt.as_str())]));
             }
             ui.label(RichText::new(tgt.as_str()).color(C_TEXT2).monospace().size(11.0));
@@ -3237,7 +3364,18 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_messages();
         let ctx = ui.ctx().clone();
-        if self.busy() {
+        if let Some((w, h, rgba)) = self.pending_preview_image.take() {
+            if let Some(pv) = self.preview.as_mut() {
+                let ci = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                pv.image = Some(ctx.load_texture(
+                    "burrow_preview_image",
+                    ci,
+                    egui::TextureOptions::LINEAR,
+                ));
+                pv.image_dims = (w, h);
+            }
+        }
+        if self.busy() || self.preview_loading {
             ctx.request_repaint_after(Duration::from_millis(60));
         }
         let full = ui.max_rect();

@@ -100,6 +100,11 @@ fn read_aligned_raw(
         return Ok(0);
     }
     let n = (got - skip).min(buf.len());
+    let n = if size_limit > 0 {
+        n.min(size_limit.saturating_sub(offset) as usize)
+    } else {
+        n
+    };
     buf[..n].copy_from_slice(&tmp[skip..skip + n]);
     Ok(n)
 }
@@ -182,7 +187,9 @@ impl Volume {
         let mut size = if raw {
             0
         } else {
-            file.metadata().map(|m| m.len()).unwrap_or(0)
+            file.metadata()
+                .map(|m| m.len().saturating_sub(base))
+                .unwrap_or(0)
         };
         if limit > 0 {
             size = if size > 0 { size.min(limit) } else { limit };
@@ -202,7 +209,7 @@ impl Volume {
     /// Total length of the underlying object: the whole device for raw
     /// volumes (IOCTL_DISK_GET_LENGTH_INFO), the file length for image files.
     pub fn total_length(&self) -> Option<u64> {
-        if self.raw {
+        let raw_len = if self.raw {
             let mut info: i64 = 0;
             let mut returned: u32 = 0;
             let ok = unsafe {
@@ -219,15 +226,22 @@ impl Volume {
             };
             if ok != 0 && info > 0 {
                 Some(info as u64)
-            } else if self.size > 0 {
-                Some(self.size)
             } else {
                 None
             }
-        } else if self.size > 0 {
-            Some(self.size)
         } else {
-            None
+            self.file.metadata().ok().map(|m| m.len())
+        };
+        if self.limit > 0 {
+            Some(
+                raw_len
+                    .map(|l| l.saturating_sub(self.base).min(self.limit))
+                    .unwrap_or(self.limit),
+            )
+        } else {
+            raw_len
+                .map(|l| l.saturating_sub(self.base))
+                .or_else(|| if self.size > 0 { Some(self.size) } else { None })
         }
     }
 
@@ -321,6 +335,15 @@ impl Volume {
             return Ok(0);
         }
         if !self.raw {
+            let max_n = if self.size > 0 {
+                if offset >= self.size {
+                    return Ok(0);
+                }
+                (self.size - offset).min(buf.len() as u64) as usize
+            } else {
+                buf.len()
+            };
+            let buf = &mut buf[..max_n];
             let mut total = 0usize;
             while total < buf.len() {
                 match self.file.seek_read(
@@ -415,9 +438,7 @@ pub fn split_range_syntax(input: &str) -> (&str, u64, u64) {
         let suffix = &input[at + 1..];
         if let Some((o, l)) = suffix.split_once('+') {
             if let (Some(off), Some(len)) = (parse_u64_auto(o), parse_u64_auto(l)) {
-                if len > 0 {
-                    return (&input[..at], off, len);
-                }
+                return (&input[..at], off, len);
             }
         } else if let Some(off) = parse_u64_auto(suffix) {
             return (&input[..at], off, 0);

@@ -113,6 +113,7 @@ fn unix_to_filetime(secs: u32) -> u64 {
 fn mk_entry(
     record_no: u64,
     is_dir: bool,
+    deleted: bool,
     name: String,
     full_path: String,
     size: u64,
@@ -142,6 +143,8 @@ fn mk_entry(
         start_vcn: 0,
         data_compressed: false,
         data_encrypted: false,
+        deleted,
+        compression_unit: 0,
         clusters_free: None,
         byte_start: None,
         byte_len: 0,
@@ -340,9 +343,19 @@ struct FatDirItem {
     ctime: u64,
 }
 
-fn parse_fat_dir(data: &[u8]) -> Vec<FatDirItem> {
+fn lfn_checksum(name11: &[u8]) -> u8 {
+    let mut sum: u8 = 0;
+    for &b in name11.iter().take(11) {
+        sum = ((sum & 1) << 7).wrapping_add(sum >> 1).wrapping_add(b);
+    }
+    sum
+}
+
+fn parse_fat_dir(data: &[u8], fat_type: u8) -> Vec<FatDirItem> {
     let mut out = Vec::new();
     let mut lfn: Vec<Vec<u16>> = Vec::new();
+    let mut lfn_csum: Option<u8> = None;
+    let mut lfn_valid = true;
     for chunk in data.chunks_exact(32) {
         let first = chunk[0];
         if first == 0x00 {
@@ -350,6 +363,14 @@ fn parse_fat_dir(data: &[u8]) -> Vec<FatDirItem> {
         }
         let attr = chunk[11];
         if attr == 0x0F {
+            let cs = chunk[13];
+            if let Some(prev) = lfn_csum {
+                if prev != cs {
+                    lfn_valid = false;
+                }
+            } else {
+                lfn_csum = Some(cs);
+            }
             let mut units: Vec<u16> = Vec::with_capacity(13);
             for &(a, b) in &[(1usize, 11usize), (14, 26), (28, 32)] {
                 let mut i = a;
@@ -396,7 +417,12 @@ fn parse_fat_dir(data: &[u8]) -> Vec<FatDirItem> {
                 });
             }
         }
-        let name = if !lfn.is_empty() {
+        let csum_ok = lfn_valid
+            && match lfn_csum {
+                Some(cs) if cs != 0 => cs == lfn_checksum(&chunk[0..11]),
+                _ => true,
+            };
+        let name = if !lfn.is_empty() && csum_ok {
             let mut units: Vec<u16> = Vec::new();
             for part in lfn.iter().rev() {
                 units.extend_from_slice(part);
@@ -414,6 +440,8 @@ fn parse_fat_dir(data: &[u8]) -> Vec<FatDirItem> {
             short
         };
         lfn.clear();
+        lfn_csum = None;
+        lfn_valid = true;
         if is_volume || is_dot {
             continue;
         }
@@ -421,7 +449,11 @@ fn parse_fat_dir(data: &[u8]) -> Vec<FatDirItem> {
             continue;
         }
         let first_lo = u16::from_le_bytes([chunk[26], chunk[27]]) as u32;
-        let first_hi = u16::from_le_bytes([chunk[20], chunk[21]]) as u32;
+        let first_hi = if fat_type == 32 {
+            u16::from_le_bytes([chunk[20], chunk[21]]) as u32
+        } else {
+            0
+        };
         let first_cluster = (first_hi << 16) | first_lo;
         let size = le32(chunk, 28).unwrap_or(0) as u64;
         let ctime = fat_datetime_to_filetime(
@@ -448,6 +480,7 @@ fn parse_fat_dir(data: &[u8]) -> Vec<FatDirItem> {
 fn scan_fat(
     vol: &Volume,
     fs: &FsDetect,
+    include_existing: bool,
     cancel: &AtomicBool,
     progress: &dyn Fn(ScanProgress),
 ) -> Result<ScanResult, String> {
@@ -475,7 +508,7 @@ fn scan_fat(
         if depth > 64 {
             continue;
         }
-        for it in parse_fat_dir(&data) {
+        for it in parse_fat_dir(&data, bpb.fat_type) {
             scanned += 1;
             let full = join_path(&dir_path, &it.name);
             if it.deleted {
@@ -487,6 +520,7 @@ fn scan_fat(
                 entries.push(mk_entry(
                     rec_no,
                     it.is_dir,
+                    true,
                     it.name.clone(),
                     full.clone(),
                     if it.is_dir { 0 } else { it.size },
@@ -503,10 +537,32 @@ fn scan_fat(
                         queue.push_back((b, join_path(&full, ""), depth + 1));
                     }
                 }
-            } else if it.is_dir && bpb.is_valid_cluster(it.first_cluster) && depth < 64 {
-                let d = read_fat_chain(vol, &bpb, it.first_cluster, 64 * 1024 * 1024);
-                if !d.is_empty() {
-                    queue.push_back((d, full.clone(), depth + 1));
+            } else {
+                if include_existing {
+                    let runs = if !it.is_dir && it.size > 0 {
+                        fat_cluster_runs(vol, &bpb, it.first_cluster, it.size)
+                    } else {
+                        Vec::new()
+                    };
+                    entries.push(mk_entry(
+                        rec_no,
+                        it.is_dir,
+                        false,
+                        it.name.clone(),
+                        full.clone(),
+                        if it.is_dir { 0 } else { it.size },
+                        it.ctime,
+                        it.mtime,
+                        it.mtime,
+                        runs,
+                    ));
+                    rec_no += 1;
+                }
+                if it.is_dir && bpb.is_valid_cluster(it.first_cluster) && depth < 64 {
+                    let d = read_fat_chain(vol, &bpb, it.first_cluster, 64 * 1024 * 1024);
+                    if !d.is_empty() {
+                        queue.push_back((d, full.clone(), depth + 1));
+                    }
                 }
             }
             if entries.len() >= 500_000 {
@@ -531,6 +587,7 @@ fn scan_fat(
         raw_listed: 0,
         raw_in_use: 0,
         raw_truncated: false,
+        raw_bad_chunks: 0,
         truncated,
     })
 }
@@ -590,12 +647,24 @@ fn exfat_next(vol: &Volume, bpb: &ExFatBpb, cluster: u32) -> u32 {
     }
 }
 
-fn read_exfat_chain(vol: &Volume, bpb: &ExFatBpb, start: u32, cap: u64) -> Vec<u8> {
+fn read_exfat_chain(
+    vol: &Volume,
+    bpb: &ExFatBpb,
+    start: u32,
+    no_fat_chain: bool,
+    size_hint: u64,
+    cap: u64,
+) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     let mut c = start;
     let mut guard = 0u32;
     let mut seen: HashSet<u32> = HashSet::new();
-    while bpb.is_valid_cluster(c) && guard < 2_000_000 && (out.len() as u64) < cap {
+    let max_bytes = if no_fat_chain && size_hint > 0 {
+        size_hint.min(cap)
+    } else {
+        cap
+    };
+    while bpb.is_valid_cluster(c) && guard < 2_000_000 && (out.len() as u64) < max_bytes {
         guard += 1;
         if !seen.insert(c) {
             break;
@@ -607,6 +676,13 @@ fn read_exfat_chain(vol: &Volume, bpb: &ExFatBpb, start: u32, cap: u64) -> Vec<u
         } else {
             break;
         }
+        if no_fat_chain {
+            if size_hint == 0 {
+                break;
+            }
+            c = c.saturating_add(1);
+            continue;
+        }
         let next = exfat_next(vol, bpb, c);
         if next >= 0xFFFF_FFF8 || next == c || !bpb.is_valid_cluster(next) {
             break;
@@ -616,12 +692,28 @@ fn read_exfat_chain(vol: &Volume, bpb: &ExFatBpb, start: u32, cap: u64) -> Vec<u
     out
 }
 
-fn exfat_cluster_runs(vol: &Volume, bpb: &ExFatBpb, first: u32, size: u64) -> Vec<DataRun> {
+fn exfat_cluster_runs(
+    vol: &Volume,
+    bpb: &ExFatBpb,
+    first: u32,
+    size: u64,
+    no_fat_chain: bool,
+) -> Vec<DataRun> {
     let mut runs: Vec<DataRun> = Vec::new();
     if size == 0 || !bpb.is_valid_cluster(first) {
         return runs;
     }
     let need = (size + bpb.cluster_size - 1) / bpb.cluster_size;
+    if no_fat_chain {
+        let mut covered = 0u64;
+        let mut c = first;
+        while covered < need && bpb.is_valid_cluster(c) {
+            push_run(&mut runs, Some(bpb.cluster_sector(c)), bpb.spc);
+            covered += 1;
+            c = c.saturating_add(1);
+        }
+        return runs;
+    }
     let mut covered = 0u64;
     let mut cur = first;
     let mut guard = 0u32;
@@ -657,6 +749,8 @@ struct ExFatItem {
     is_dir: bool,
     first_cluster: u32,
     size: u64,
+    dir_size: u64,
+    no_fat_chain: bool,
     mtime: u64,
     ctime: u64,
 }
@@ -677,7 +771,7 @@ fn parse_exfat_dir(data: &[u8]) -> Vec<ExFatItem> {
             let create_ts = le32(data, i + 8).unwrap_or(0);
             let mod_ts = le32(data, i + 12).unwrap_or(0);
             let mut j = i + 32;
-            let mut stream: Option<(u32, u64)> = None;
+            let mut stream: Option<(u32, u64, bool)> = None;
             let mut name_len = 0usize;
             let mut name_units: Vec<u16> = Vec::new();
             let mut ok = true;
@@ -694,10 +788,12 @@ fn parse_exfat_dir(data: &[u8]) -> Vec<ExFatItem> {
                     break;
                 }
                 if sty == 0x40 {
+                    let sec_flags = data[j + 1];
+                    let no_fat_chain = (sec_flags & 0x02) != 0;
                     name_len = data[j + 3] as usize;
                     let first = le32(data, j + 20).unwrap_or(0);
                     let dlen = le64(data, j + 24).unwrap_or(0);
-                    stream = Some((first, dlen));
+                    stream = Some((first, dlen, no_fat_chain));
                 } else if sty == 0x41 {
                     let mut o = 2usize;
                     while o + 1 < 32 {
@@ -712,7 +808,7 @@ fn parse_exfat_dir(data: &[u8]) -> Vec<ExFatItem> {
                 j += 32;
             }
             if ok {
-                if let Some((first, dlen)) = stream {
+                if let Some((first, dlen, no_fat_chain)) = stream {
                     name_units.truncate(name_len.min(name_units.len()));
                     let name = String::from_utf16_lossy(&name_units);
                     if !name.is_empty() {
@@ -731,6 +827,8 @@ fn parse_exfat_dir(data: &[u8]) -> Vec<ExFatItem> {
                             is_dir,
                             first_cluster: first,
                             size: if is_dir { 0 } else { dlen },
+                            dir_size: if is_dir { dlen } else { 0 },
+                            no_fat_chain,
                             mtime,
                             ctime,
                         });
@@ -748,12 +846,13 @@ fn parse_exfat_dir(data: &[u8]) -> Vec<ExFatItem> {
 fn scan_exfat(
     vol: &Volume,
     fs: &FsDetect,
+    include_existing: bool,
     cancel: &AtomicBool,
     progress: &dyn Fn(ScanProgress),
 ) -> Result<ScanResult, String> {
     let bpb = parse_exfat_bpb(vol)?;
     let prefix = drive_prefix(&vol.path);
-    let root_data = read_exfat_chain(vol, &bpb, bpb.root_cluster, 64 * 1024 * 1024);
+    let root_data = read_exfat_chain(vol, &bpb, bpb.root_cluster, false, 0, 64 * 1024 * 1024);
     let mut entries: Vec<MftEntry> = Vec::new();
     let mut queue: VecDeque<(Vec<u8>, String, u32)> = VecDeque::new();
     queue.push_back((root_data, prefix.clone(), 0));
@@ -772,13 +871,14 @@ fn scan_exfat(
             let full = join_path(&dir_path, &it.name);
             if it.deleted {
                 let runs = if !it.is_dir && it.size > 0 {
-                    exfat_cluster_runs(vol, &bpb, it.first_cluster, it.size)
+                    exfat_cluster_runs(vol, &bpb, it.first_cluster, it.size, it.no_fat_chain)
                 } else {
                     Vec::new()
                 };
                 entries.push(mk_entry(
                     rec_no,
                     it.is_dir,
+                    true,
                     it.name.clone(),
                     full.clone(),
                     it.size,
@@ -789,16 +889,51 @@ fn scan_exfat(
                 ));
                 rec_no += 1;
                 if it.is_dir && bpb.is_valid_cluster(it.first_cluster) {
-                    let off = bpb.cluster_sector(it.first_cluster) * bpb.bps;
-                    let mut b = vec![0u8; bpb.cluster_size as usize];
-                    if vol.read_at(off, &mut b).map(|n| n == b.len()).unwrap_or(false) {
-                        queue.push_back((b, join_path(&full, ""), depth + 1));
+                    let d = read_exfat_chain(
+                        vol,
+                        &bpb,
+                        it.first_cluster,
+                        it.no_fat_chain,
+                        it.dir_size,
+                        bpb.cluster_size,
+                    );
+                    if !d.is_empty() {
+                        queue.push_back((d, join_path(&full, ""), depth + 1));
                     }
                 }
-            } else if it.is_dir && bpb.is_valid_cluster(it.first_cluster) && depth < 64 {
-                let d = read_exfat_chain(vol, &bpb, it.first_cluster, 64 * 1024 * 1024);
-                if !d.is_empty() {
-                    queue.push_back((d, full.clone(), depth + 1));
+            } else {
+                if include_existing {
+                    let runs = if !it.is_dir && it.size > 0 {
+                        exfat_cluster_runs(vol, &bpb, it.first_cluster, it.size, it.no_fat_chain)
+                    } else {
+                        Vec::new()
+                    };
+                    entries.push(mk_entry(
+                        rec_no,
+                        it.is_dir,
+                        false,
+                        it.name.clone(),
+                        full.clone(),
+                        it.size,
+                        it.ctime,
+                        it.mtime,
+                        it.mtime,
+                        runs,
+                    ));
+                    rec_no += 1;
+                }
+                if it.is_dir && bpb.is_valid_cluster(it.first_cluster) && depth < 64 {
+                    let d = read_exfat_chain(
+                        vol,
+                        &bpb,
+                        it.first_cluster,
+                        it.no_fat_chain,
+                        it.dir_size,
+                        64 * 1024 * 1024,
+                    );
+                    if !d.is_empty() {
+                        queue.push_back((d, full.clone(), depth + 1));
+                    }
                 }
             }
             if entries.len() >= 500_000 {
@@ -823,6 +958,7 @@ fn scan_exfat(
         raw_listed: 0,
         raw_in_use: 0,
         raw_truncated: false,
+        raw_bad_chunks: 0,
         truncated,
     })
 }
@@ -848,8 +984,11 @@ struct ExtInode {
     mtime: u32,
     atime: u32,
     ctime: u32,
+    links: u16,
+    flags: u32,
     blocks_lo: u32,
     block: [u32; 15],
+    block_bytes: [u8; 60],
 }
 
 impl ExtInode {
@@ -912,7 +1051,11 @@ fn parse_ext_inode(slice: &[u8], num: u32) -> Option<ExtInode> {
     let ctime = le32(slice, 12)?;
     let mtime = le32(slice, 16)?;
     let dtime = le32(slice, 20)?;
+    let links = le16(slice, 26).unwrap_or(0);
     let blocks_lo = le32(slice, 28)?;
+    let flags = le32(slice, 32).unwrap_or(0);
+    let mut block_bytes = [0u8; 60];
+    block_bytes.copy_from_slice(&slice[0x28..0x28 + 60]);
     let mut block = [0u32; 15];
     for (i, b) in block.iter_mut().enumerate() {
         *b = le32(slice, 0x28 + i * 4)?;
@@ -936,8 +1079,11 @@ fn parse_ext_inode(slice: &[u8], num: u32) -> Option<ExtInode> {
         mtime,
         atime,
         ctime,
+        links,
+        flags,
         blocks_lo,
         block,
+        block_bytes,
     })
 }
 
@@ -1026,9 +1172,102 @@ fn ext_walk_indirect(
     }
 }
 
+const EXT4_EXTENTS_FL: u32 = 0x0008_0000;
+const EXT4_EXT_MAGIC: u16 = 0xF30A;
+
+fn ext4_walk_extents(
+    vol: &Volume,
+    block_size: u64,
+    node: &[u8],
+    needed: u64,
+    covered: &mut u64,
+    depth_guard: u32,
+    runs: &mut Vec<DataRun>,
+) {
+    if depth_guard > 8 || node.len() < 12 || *covered >= needed {
+        return;
+    }
+    let magic = le16(node, 0).unwrap_or(0);
+    let entries = le16(node, 2).unwrap_or(0) as usize;
+    let depth = le16(node, 6).unwrap_or(0);
+    if magic != EXT4_EXT_MAGIC {
+        return;
+    }
+    let avail = (node.len() - 12) / 12;
+    let count = entries.min(avail);
+    if depth == 0 {
+        for i in 0..count {
+            if *covered >= needed {
+                break;
+            }
+            let off = 12 + i * 12;
+            let ee_block = le32(node, off).unwrap_or(0) as u64;
+            let ee_len_raw = le16(node, off + 4).unwrap_or(0);
+            let unwritten = ee_len_raw > 32768;
+            let ee_len = if unwritten {
+                (ee_len_raw - 32768) as u64
+            } else {
+                ee_len_raw as u64
+            };
+            let ee_start_hi = le16(node, off + 6).unwrap_or(0) as u64;
+            let ee_start_lo = le32(node, off + 8).unwrap_or(0) as u64;
+            let phys = (ee_start_hi << 32) | ee_start_lo;
+            if ee_block > *covered {
+                let gap = (ee_block - *covered).min(needed - *covered);
+                push_run(runs, None, gap);
+                *covered += gap;
+            }
+            if *covered >= needed || ee_len == 0 {
+                continue;
+            }
+            let take = ee_len.min(needed - *covered);
+            if unwritten || phys == 0 {
+                push_run(runs, None, take);
+            } else {
+                push_run(runs, Some(phys), take);
+            }
+            *covered += take;
+        }
+    } else {
+        for i in 0..count {
+            if *covered >= needed {
+                break;
+            }
+            let off = 12 + i * 12;
+            let ei_leaf_lo = le32(node, off + 4).unwrap_or(0) as u64;
+            let ei_leaf_hi = le16(node, off + 8).unwrap_or(0) as u64;
+            let child_blk = (ei_leaf_hi << 32) | ei_leaf_lo;
+            if child_blk == 0 {
+                continue;
+            }
+            let mut buf = vec![0u8; block_size as usize];
+            if vol
+                .read_at(child_blk * block_size, &mut buf)
+                .map(|n| n == buf.len())
+                .unwrap_or(false)
+            {
+                ext4_walk_extents(
+                    vol,
+                    block_size,
+                    &buf,
+                    needed,
+                    covered,
+                    depth_guard + 1,
+                    runs,
+                );
+            }
+        }
+    }
+}
+
 fn ext_runs(vol: &Volume, block_size: u64, ino: &ExtInode, needed: u64) -> Vec<DataRun> {
     let mut runs: Vec<DataRun> = Vec::new();
     if needed == 0 {
+        return runs;
+    }
+    if ino.flags & EXT4_EXTENTS_FL != 0 {
+        let mut covered = 0u64;
+        ext4_walk_extents(vol, block_size, &ino.block_bytes, needed, &mut covered, 0, &mut runs);
         return runs;
     }
     let mut covered = 0u64;
@@ -1074,7 +1313,7 @@ fn ext_runs(vol: &Volume, block_size: u64, ino: &ExtInode, needed: u64) -> Vec<D
     runs
 }
 
-fn parse_ext_dirents(block: &[u8], out: &mut Vec<(u32, String, u8)>) {
+fn parse_ext_dirents(block: &[u8], max_inodes: u64, out: &mut Vec<(u32, String, u8)>) {
     let mut pos = 0usize;
     while pos + 8 <= block.len() {
         let ino = le32(block, pos).unwrap_or(0);
@@ -1088,13 +1327,50 @@ fn parse_ext_dirents(block: &[u8], out: &mut Vec<(u32, String, u8)>) {
             let name = String::from_utf8_lossy(&block[pos + 8..pos + 8 + name_len]).to_string();
             out.push((ino, name, ftype));
         }
-        pos += rec_len;
+        // Inspect slack space inside `rec_len` for deleted directory entries.
+        let actual = if ino != 0 {
+            ((8 + name_len + 3) & !3).max(8)
+        } else {
+            8
+        };
+        let entry_end = pos + rec_len;
+        let mut s = pos + actual;
+        while s + 8 <= entry_end {
+            let sub_ino = le32(block, s).unwrap_or(0);
+            let sub_rec_len = le16(block, s + 4).unwrap_or(0) as usize;
+            let sub_name_len = block[s + 6] as usize;
+            let sub_ftype = block[s + 7];
+            if sub_ino > 0
+                && (sub_ino as u64) <= max_inodes
+                && sub_rec_len >= 8
+                && s + sub_rec_len <= entry_end
+                && sub_name_len > 0
+                && sub_name_len <= 255
+                && 8 + sub_name_len <= sub_rec_len
+            {
+                let raw_name = &block[s + 8..s + 8 + sub_name_len];
+                if let Ok(name) = std::str::from_utf8(raw_name) {
+                    if name != "."
+                        && name != ".."
+                        && !name.is_empty()
+                        && name.chars().all(|c| !c.is_control() && c != '/' && c != '\0')
+                    {
+                        out.push((sub_ino, name.to_string(), sub_ftype));
+                    }
+                }
+                s += ((8 + sub_name_len + 3) & !3).max(8);
+            } else {
+                s += 4;
+            }
+        }
+        pos = entry_end;
     }
 }
 
 fn scan_ext(
     vol: &Volume,
     fs: &FsDetect,
+    include_existing: bool,
     cancel: &AtomicBool,
     progress: &dyn Fn(ScanProgress),
 ) -> Result<ScanResult, String> {
@@ -1105,8 +1381,8 @@ fn scan_ext(
     } else {
         0
     };
-    // ---- pass 1: scan all inode tables for deleted inodes
-    let mut deleted: Vec<ExtInode> = Vec::new();
+    // ---- pass 1: scan all inode tables for deleted (and optionally live) inodes
+    let mut deleted: Vec<(ExtInode, bool)> = Vec::new();
     let mut inodes_scanned: u64 = 0;
     let inodes_per_chunk = ((1024 * 1024) / sb.inode_size.max(1)).max(1);
     for g in 0..ngroups {
@@ -1141,7 +1417,14 @@ fn scan_ext(
                 if let Some(ino) = parse_ext_inode(slice, num) {
                     let ft = ino.ftype();
                     if ino.dtime != 0 && (ft == 0x8000 || ft == 0x4000) && ino.mode != 0 {
-                        deleted.push(ino);
+                        deleted.push((ino, true));
+                    } else if include_existing
+                        && ino.dtime == 0
+                        && ino.links > 0
+                        && ino.num >= 11
+                        && (ft == 0x8000 || ft == 0x4000)
+                    {
+                        deleted.push((ino, false));
                     }
                 }
             }
@@ -1193,7 +1476,7 @@ fn scan_ext(
                     let mut block = vec![0u8; bs as usize];
                     let off = (lcn + b) * bs;
                     if vol.read_at(off, &mut block).map(|n| n == bs as usize).unwrap_or(false) {
-                        parse_ext_dirents(&block, &mut dir_entries);
+                        parse_ext_dirents(&block, sb.inodes_count, &mut dir_entries);
                     }
                     blocks_seen += 1;
                 }
@@ -1226,7 +1509,7 @@ fn scan_ext(
 
     // ---- build entries
     let mut entries: Vec<MftEntry> = Vec::new();
-    for ino in &deleted {
+    for (ino, is_deleted) in &deleted {
         if entries.len() >= 500_000 {
             truncated = true;
             break;
@@ -1235,7 +1518,11 @@ fn scan_ext(
         let (name, full) = match names.get(&ino.num) {
             Some((n, p)) => (n.clone(), p.clone()),
             None => {
-                let n = format!("deleted_inode_{}.bin", ino.num);
+                let n = if *is_deleted {
+                    format!("deleted_inode_{}.bin", ino.num)
+                } else {
+                    format!("inode_{}.bin", ino.num)
+                };
                 (n.clone(), join_path(&prefix, &n))
             }
         };
@@ -1248,6 +1535,7 @@ fn scan_ext(
         let mut e = mk_entry(
             ino.num as u64,
             is_dir,
+            *is_deleted,
             name,
             full,
             if is_dir { 0 } else { ino.size },
@@ -1269,6 +1557,7 @@ fn scan_ext(
         raw_listed: 0,
         raw_in_use: 0,
         raw_truncated: false,
+        raw_bad_chunks: 0,
         truncated,
     })
 }
@@ -1318,6 +1607,8 @@ fn scan_raw(
             start_vcn: 0,
             data_compressed: false,
             data_encrypted: false,
+            deleted: true,
+            compression_unit: 0,
             clusters_free: None,
             byte_start: Some(h.start),
             byte_len: h.size,
@@ -1333,6 +1624,7 @@ fn scan_raw(
         raw_listed: hits.hits.len(),
         raw_in_use: hits.in_use,
         raw_truncated: hits.truncated,
+        raw_bad_chunks: hits.bad_chunks,
         truncated: false,
     })
 }
@@ -1342,6 +1634,7 @@ fn scan_raw(
 pub fn scan_other(
     vol: &Volume,
     fs: &FsDetect,
+    include_existing: bool,
     cancel: &AtomicBool,
     progress: &dyn Fn(ScanProgress),
 ) -> Result<ScanResult, String> {
@@ -1353,7 +1646,7 @@ pub fn scan_other(
     });
     match fs.kind {
         FsKind::Fat => {
-            let mut sr = scan_fat(vol, fs, cancel, progress)?;
+            let mut sr = scan_fat(vol, fs, include_existing, cancel, progress)?;
             let st = scan::append_full_volume_raw(
                 vol,
                 fs.unit_size.max(512),
@@ -1367,10 +1660,11 @@ pub fn scan_other(
             sr.raw_listed = st.listed;
             sr.raw_in_use = st.in_use;
             sr.raw_truncated = st.truncated;
+            sr.raw_bad_chunks = st.bad_chunks;
             Ok(sr)
         }
         FsKind::ExFat => {
-            let mut sr = scan_exfat(vol, fs, cancel, progress)?;
+            let mut sr = scan_exfat(vol, fs, include_existing, cancel, progress)?;
             let st = scan::append_full_volume_raw(
                 vol,
                 fs.unit_size.max(512),
@@ -1384,10 +1678,11 @@ pub fn scan_other(
             sr.raw_listed = st.listed;
             sr.raw_in_use = st.in_use;
             sr.raw_truncated = st.truncated;
+            sr.raw_bad_chunks = st.bad_chunks;
             Ok(sr)
         }
         FsKind::Ext => {
-            let mut sr = scan_ext(vol, fs, cancel, progress)?;
+            let mut sr = scan_ext(vol, fs, include_existing, cancel, progress)?;
             let st = scan::append_full_volume_raw(
                 vol,
                 fs.unit_size.max(512),
@@ -1401,6 +1696,7 @@ pub fn scan_other(
             sr.raw_listed = st.listed;
             sr.raw_in_use = st.in_use;
             sr.raw_truncated = st.truncated;
+            sr.raw_bad_chunks = st.bad_chunks;
             Ok(sr)
         }
         FsKind::Hfs | FsKind::Apfs | FsKind::Ufs | FsKind::Refs => {

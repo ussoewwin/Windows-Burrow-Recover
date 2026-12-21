@@ -16,9 +16,8 @@ pub fn load() -> HashMap<String, String> {
     let mut dict: HashMap<String, String> = HashMap::new();
     if let Ok(text) = std::fs::read_to_string(config_path()) {
         for line in text.lines() {
-            let parts: Vec<&str> = line.split('=').collect();
-            if parts.len() == 2 {
-                dict.insert(parts[0].trim().to_string(), parts[1].trim().to_string());
+            if let Some((k, v)) = line.split_once('=') {
+                dict.insert(k.trim().to_string(), v.trim().to_string());
             }
         }
     }

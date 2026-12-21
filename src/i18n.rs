@@ -377,6 +377,12 @@ const JA: &[(&str, &str)] = &[
     ("LogPartFailed", "パーティション走査失敗: {0}"),
     ("DiskPartUse", "選択したパーティションを対象にする"),
     ("LogPartTarget", "対象を変更: {0}"),
+    ("IncludeExisting", "既存ファイルも含める (VSS/破損FS向け)"),
+    ("StateExisting", "既存"),
+    ("LogNoTarget", "対象ボリューム／イメージを指定してください"),
+    ("NoLabel", "(ラベルなし)"),
+    ("PreviewLoading", "プレビュー読み込み中..."),
+    ("LogRawBadChunks", "全ボリューム走査: 読み取り不能サブチャンク {0} 件を 0x00 で埋め戻しました"),
 
 ];
 
@@ -598,6 +604,12 @@ const EN: &[(&str, &str)] = &[
     ("LogPartFailed", "Partition scan failed: {0}"),
     ("DiskPartUse", "Use selected partition as target"),
     ("LogPartTarget", "Target changed: {0}"),
+    ("IncludeExisting", "Include existing files (for VSS / damaged FS)"),
+    ("StateExisting", "Existing"),
+    ("LogNoTarget", "Please specify a target volume or image"),
+    ("NoLabel", "(No label)"),
+    ("PreviewLoading", "Loading preview..."),
+    ("LogRawBadChunks", "Full-volume scan: {0} unreadable sub-chunks zero-filled"),
 
 ];
 
@@ -819,6 +831,12 @@ const CS: &[(&str, &str)] = &[
     ("LogPartFailed", "分区扫描失败: {0}"),
     ("DiskPartUse", "将所选分区设为目标"),
     ("LogPartTarget", "目标已更改: {0}"),
+    ("IncludeExisting", "包含现有文件 (适用于 VSS / 损坏FS)"),
+    ("StateExisting", "现有"),
+    ("LogNoTarget", "请指定目标卷或镜像"),
+    ("NoLabel", "(无卷标)"),
+    ("PreviewLoading", "正在加载预览..."),
+    ("LogRawBadChunks", "全卷扫描: 已将 {0} 个无法读取的子块填零"),
 
 ];
 
@@ -1040,6 +1058,12 @@ const CT: &[(&str, &str)] = &[
     ("LogPartFailed", "分割區掃描失敗: {0}"),
     ("DiskPartUse", "將所選分割區設為目標"),
     ("LogPartTarget", "目標已變更: {0}"),
+    ("IncludeExisting", "包含現有檔案 (適用於 VSS / 損毀FS)"),
+    ("StateExisting", "現有"),
+    ("LogNoTarget", "請指定目標磁碟區或映像"),
+    ("NoLabel", "(無標籤)"),
+    ("PreviewLoading", "正在載入預覽..."),
+    ("LogRawBadChunks", "全磁碟區掃描: 已將 {0} 個無法讀取的子區塊填零"),
 
 ];
 
@@ -1261,6 +1285,12 @@ const FR: &[(&str, &str)] = &[
     ("LogPartFailed", "Échec de l'analyse des partitions : {0}"),
     ("DiskPartUse", "Utiliser la partition sélectionnée comme cible"),
     ("LogPartTarget", "Cible modifiée : {0}"),
+    ("IncludeExisting", "Inclure les fichiers existants (VSS / FS endommagé)"),
+    ("StateExisting", "Existant"),
+    ("LogNoTarget", "Veuillez spécifier un volume ou une image cible"),
+    ("NoLabel", "(Sans étiquette)"),
+    ("PreviewLoading", "Chargement de l'aperçu..."),
+    ("LogRawBadChunks", "Analyse complète : {0} sous-blocs illisibles remplis de zéros"),
 
 ];
 
@@ -1482,6 +1512,12 @@ const ES: &[(&str, &str)] = &[
     ("LogPartFailed", "Error en el análisis de particiones: {0}"),
     ("DiskPartUse", "Usar la partición seleccionada como destino"),
     ("LogPartTarget", "Destino cambiado: {0}"),
+    ("IncludeExisting", "Incluir archivos existentes (VSS / FS dañado)"),
+    ("StateExisting", "Existente"),
+    ("LogNoTarget", "Especifique un volumen o imagen de destino"),
+    ("NoLabel", "(Sin etiqueta)"),
+    ("PreviewLoading", "Cargando vista previa..."),
+    ("LogRawBadChunks", "Análisis completo: {0} subbloques ilegibles rellenados con ceros"),
 
 ];
 

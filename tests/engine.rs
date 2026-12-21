@@ -549,8 +549,16 @@ fn synthetic_ntfs_scan_recover_carve() {
     let cancel = AtomicBool::new(false);
 
     // ---------------------------------------------------------------- scan
-    let res = scan::scan_volume(img, &ScanOptions { check_bitmap: true }, &cancel, &|_| {})
-        .expect("scan should succeed");
+    let res = scan::scan_volume(
+        img,
+        &ScanOptions {
+            check_bitmap: true,
+            include_existing: false,
+        },
+        &cancel,
+        &|_| {},
+    )
+    .expect("scan should succeed");
     assert_eq!(res.boot.cluster_size, CLUSTER as u64);
     assert_eq!(res.boot.mft_record_size, REC as u32);
     assert_eq!(res.total_records, 32);
@@ -1266,6 +1274,7 @@ fn image_creation_and_range_view() {
         img_path.to_str().unwrap(),
         &out_path,
         None,
+        0x00,
         &cancel,
         &|_| {},
     )
@@ -1336,7 +1345,442 @@ fn partition_scan_finds_ntfs() {
     std::fs::write(&img2_path, &img2).unwrap();
     let ps2 = partition::scan_partitions(img2_path.to_str().unwrap(), &cancel, &|_| {}).unwrap();
     assert!(ps2.hits.iter().any(|h| h.source == "MBR" && h.offset == p_off as u64));
+    // ------------------------------------------- regression tests for bugfixes
     assert!(ps2.hits.iter().any(|h| h.kind == "NTFS" && h.offset == p_off as u64));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn include_existing_lists_live_ntfs_and_preserves_timestamps() {
+    let dir = std::env::temp_dir().join(format!("wdr_existing_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img_path = dir.join("vol.img");
+    write_image(&img_path);
+    let img = img_path.to_str().unwrap();
+    let cancel = AtomicBool::new(false);
+
+    let res = scan::scan_volume(
+        img,
+        &ScanOptions {
+            check_bitmap: true,
+            include_existing: true,
+        },
+        &cancel,
+        &|_| {},
+    )
+    .expect("scan with include_existing");
+    let alive = res
+        .entries
+        .iter()
+        .find(|e| e.name == "alive.bin")
+        .expect("alive.bin must be listed when include_existing=true");
+    assert!(!alive.deleted);
+    assert_eq!(alive.size, 100);
+
+    let rep = recover::recover_entries(
+        img,
+        std::slice::from_ref(alive),
+        &dir.join("out"),
+        false,
+        &recover::RecoverOptions::default(),
+        &cancel,
+        &|_| {},
+    )
+    .expect("recover alive.bin");
+    assert_eq!(rep.files.len(), 1);
+    let got = std::fs::read(&rep.files[0].path).unwrap();
+    assert_eq!(got.len(), 100);
+    assert!(got.iter().all(|&b| b == 0x33));
+    // Verify timestamp was applied (133_000_000_000_000_000 FILETIME ~ year 2022).
+    let meta = std::fs::metadata(&rep.files[0].path).unwrap();
+    let mtime = meta
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert_eq!(mtime, 1_655_526_400);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn extension_record_garbage_size_does_not_corrupt_base_size() {
+    let dir = std::env::temp_dir().join(format!("wdr_ext_size_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img_path = dir.join("vol.img");
+    write_image(&img_path);
+
+    // Corrupt offsets 40..56 of the extension record (record 24, start_vcn == 1)
+    // with huge bogus numbers; real_size on record 23 (8192) must remain intact.
+    let mut raw = std::fs::read(&img_path).unwrap();
+    let mft_base = MFT_LCN as usize * CLUSTER;
+    let rec24 = mft_base + 24 * REC;
+    // Attribute 0 starts at offset 56; its non-resident header offsets +40..+56:
+    raw[rec24 + 56 + 40..rec24 + 56 + 56].fill(0x7F);
+    std::fs::write(&img_path, &raw).unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let res = scan::scan_volume(
+        img_path.to_str().unwrap(),
+        &ScanOptions::default(),
+        &cancel,
+        &|_| {},
+    )
+    .expect("scan ok");
+    let split = res
+        .entries
+        .iter()
+        .find(|e| e.name == "split.bin")
+        .expect("split.bin");
+    assert_eq!(split.size, 8192, "extension record must not corrupt size");
+    assert_eq!(split.runs.len(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn carve_real_multifile_zip_and_exif_jpeg() {
+    use burrowrecover::volume::Volume;
+
+    let dir = std::env::temp_dir().join(format!("wdr_zip_jpg_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img_path = dir.join("media.img");
+    let mut img = vec![0u8; 512 * 1024];
+
+    // Build a real 2-file ZIP with proper Central Directory + EOCD.
+    let mut zip: Vec<u8> = Vec::new();
+    let lfh1_off = 0u32;
+    zip.extend_from_slice(b"PK\x03\x04");
+    zip.extend_from_slice(&20u16.to_le_bytes()); // version (4..6)
+    zip.extend_from_slice(&[0u8; 12]); // flags/method/time/date/crc (6..18)
+    zip.extend_from_slice(&3u32.to_le_bytes()); // comp size (18..22)
+    zip.extend_from_slice(&3u32.to_le_bytes()); // uncomp size (22..26)
+    zip.extend_from_slice(&5u16.to_le_bytes()); // fn len (26..28)
+    zip.extend_from_slice(&0u16.to_le_bytes()); // extra len (28..30)
+    zip.extend_from_slice(b"a.txt");
+    zip.extend_from_slice(b"abc");
+
+    let lfh2_off = zip.len() as u32;
+    zip.extend_from_slice(b"PK\x03\x04");
+    zip.extend_from_slice(&20u16.to_le_bytes()); // version (4..6)
+    zip.extend_from_slice(&[0u8; 12]); // flags/method/time/date/crc (6..18)
+    zip.extend_from_slice(&4u32.to_le_bytes()); // comp size (18..22)
+    zip.extend_from_slice(&4u32.to_le_bytes()); // uncomp size (22..26)
+    zip.extend_from_slice(&5u16.to_le_bytes()); // fn len (26..28)
+    zip.extend_from_slice(&0u16.to_le_bytes()); // extra len (28..30)
+    zip.extend_from_slice(b"b.txt");
+    zip.extend_from_slice(b"defg");
+
+    let cd_off = zip.len() as u32;
+    for (name, lfh) in [(b"a.txt", lfh1_off), (b"b.txt", lfh2_off)] {
+        zip.extend_from_slice(b"PK\x01\x02");
+        zip.extend_from_slice(&20u16.to_le_bytes()); // ver made by
+        zip.extend_from_slice(&20u16.to_le_bytes()); // ver needed
+        zip.extend_from_slice(&[0u8; 20]);
+        zip.extend_from_slice(&5u16.to_le_bytes()); // fn len
+        zip.extend_from_slice(&[0u8; 12]);
+        zip.extend_from_slice(&lfh.to_le_bytes()); // rel offset
+        zip.extend_from_slice(name);
+    }
+    let cd_size = zip.len() as u32 - cd_off;
+    zip.extend_from_slice(b"PK\x05\x06");
+    zip.extend_from_slice(&[0u8; 4]);
+    zip.extend_from_slice(&2u16.to_le_bytes());
+    zip.extend_from_slice(&2u16.to_le_bytes());
+    zip.extend_from_slice(&cd_size.to_le_bytes());
+    zip.extend_from_slice(&cd_off.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    img[4096..4096 + zip.len()].copy_from_slice(&zip);
+
+    // Build a JPEG with an APP1 EXIF segment containing an embedded thumbnail (FF D8 ... FF D9).
+    let mut jpg: Vec<u8> = vec![0xFF, 0xD8];
+    let mut app1_payload = b"Exif\0\0".to_vec();
+    app1_payload.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0x11, 0x22, 0xFF, 0xD9]);
+    let app1_len = (app1_payload.len() + 2) as u16;
+    jpg.extend_from_slice(&[0xFF, 0xE1]);
+    jpg.extend_from_slice(&app1_len.to_be_bytes());
+    jpg.extend_from_slice(&app1_payload);
+    // SOS header (len 4) + scan data + final EOI.
+    jpg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x01, 0x00, 0xAA, 0xBB, 0xCC, 0xFF, 0xD9]);
+    img[65536..65536 + jpg.len()].copy_from_slice(&jpg);
+
+    std::fs::write(&img_path, &img).unwrap();
+    let vol = Volume::open(img_path.to_str().unwrap()).unwrap();
+    let cancel = AtomicBool::new(false);
+    let res = carve::carve_runs(
+        &vol,
+        4096,
+        &[(0, (img.len() / 4096) as u64)],
+        16 * 1024 * 1024,
+        None,
+        &cancel,
+        &|_| {},
+    )
+    .expect("carve ok");
+
+    let zips: Vec<_> = res.hits.iter().filter(|h| h.kind == "zip").collect();
+    assert_eq!(zips.len(), 1, "internal LFH must not produce duplicate ZIP hits: {:?}", zips);
+    assert_eq!(zips[0].start, 4096);
+    assert_eq!(zips[0].size, zip.len() as u64);
+
+    let j = res
+        .hits
+        .iter()
+        .find(|h| h.kind == "jpg" && h.start == 65536)
+        .expect("main JPEG hit");
+    assert_eq!(j.size, jpg.len() as u64, "EXIF thumbnail FF D9 must not truncate JPEG");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn image_creation_raw_disk_and_range_clamping() {
+    use burrowrecover::image;
+    use burrowrecover::volume::Volume;
+
+    let dir = std::env::temp_dir().join(format!("wdr_raw_img_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src_path = dir.join("disk.img");
+    let mut disk = vec![0x5Au8; 64 * 1024];
+    disk[510] = 0x55;
+    disk[511] = 0xAA; // MBR signature only — no recognizable FS at offset 0
+    std::fs::write(&src_path, &disk).unwrap();
+
+    let out_path = dir.join("disk_copy.img");
+    let cancel = AtomicBool::new(false);
+    let rep = image::create_image(
+        src_path.to_str().unwrap(),
+        &out_path,
+        None,
+        0xFF,
+        &cancel,
+        &|_| {},
+    )
+    .expect("raw non-FS image creation must succeed");
+    assert_eq!(rep.bytes, disk.len() as u64);
+    assert_eq!(std::fs::read(&out_path).unwrap(), disk);
+
+    // Range-limited image file read must clamp strictly to limit.
+    let range_path = format!("{}@0x1000+0x100", src_path.to_str().unwrap());
+    let vol = Volume::open(&range_path).unwrap();
+    let mut buf = vec![0u8; 4096];
+    let n = vol.read_at(0, &mut buf).unwrap();
+    assert_eq!(n, 0x100, "read_at must clamp to range limit");
+    assert_eq!(vol.read_at(0x100, &mut buf).unwrap(), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn partition_scan_ebr_and_chunk_boundary() {
+    use burrowrecover::partition;
+
+    let dir = std::env::temp_dir().join(format!("wdr_ebr_bnd_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img_path = dir.join("ebr.img");
+    let mb8 = 8 * 1024 * 1024usize;
+    let mut img = vec![0u8; mb8 + 64 * 1024];
+
+    // MBR entry 1: extended partition (0x05) starting at LBA 2048.
+    img[510] = 0x55;
+    img[511] = 0xAA;
+    img[446 + 4] = 0x05;
+    img[446 + 8..446 + 12].copy_from_slice(&2048u32.to_le_bytes());
+    img[446 + 12..446 + 16].copy_from_slice(&4096u32.to_le_bytes());
+    // EBR at LBA 2048: logical partition (0x07) at rel LBA 64 (abs 2112), size 2000 sectors.
+    let ebr = 2048 * 512;
+    img[ebr + 446 + 4] = 0x07;
+    img[ebr + 446 + 8..ebr + 446 + 12].copy_from_slice(&64u32.to_le_bytes());
+    img[ebr + 446 + 12..ebr + 446 + 16].copy_from_slice(&2000u32.to_le_bytes());
+    img[ebr + 510] = 0x55;
+    img[ebr + 511] = 0xAA;
+
+    // Place an Ext superblock straddling the 8 MiB chunk boundary:
+    // fs_start = 8 MiB - 512 -> superblock at 8 MiB + 512.
+    let fs_start = mb8 - 512;
+    let sb = fs_start + 1024;
+    img[sb..sb + 4].copy_from_slice(&128u32.to_le_bytes()); // inodes
+    img[sb + 4..sb + 8].copy_from_slice(&4096u32.to_le_bytes()); // blocks
+    img[sb + 24..sb + 28].copy_from_slice(&0u32.to_le_bytes()); // log bs
+    img[sb + 32..sb + 36].copy_from_slice(&4096u32.to_le_bytes()); // bpg
+    img[sb + 40..sb + 44].copy_from_slice(&128u32.to_le_bytes()); // ipg
+    img[sb + 0x38..sb + 0x3A].copy_from_slice(&0xEF53u16.to_le_bytes());
+
+    std::fs::write(&img_path, &img).unwrap();
+    let cancel = AtomicBool::new(false);
+    let ps = partition::scan_partitions(img_path.to_str().unwrap(), &cancel, &|_| {}).unwrap();
+    assert!(
+        ps.hits
+            .iter()
+            .any(|h| h.source == "MBR" && h.offset == 2112 * 512 && h.size == 2000 * 512),
+        "logical EBR partition missing: {:?}",
+        ps.hits
+    );
+    assert!(
+        ps.hits
+            .iter()
+            .any(|h| h.kind == "Ext" && h.offset == fs_start as u64),
+        "Ext superblock crossing 8 MiB boundary missing: {:?}",
+        ps.hits
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn preview_decodes_image_larger_than_64k() {
+    use burrowrecover::preview;
+
+    let dir = std::env::temp_dir().join(format!("wdr_pv_big_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img_path = dir.join("vol.img");
+    write_image(&img_path);
+
+    // Create a valid BMP > 64 KiB (200x120x3 + 54 = 72054 bytes) and place it at cluster 250.
+    let w = 200u32;
+    let h = 120u32;
+    let row = ((w * 3 + 3) & !3) as usize;
+    let pix_len = row * h as usize;
+    let bmp_len = 54 + pix_len;
+    assert!(bmp_len > preview::PREVIEW_MAX);
+    let mut bmp = vec![0u8; bmp_len];
+    bmp[0..2].copy_from_slice(b"BM");
+    bmp[2..6].copy_from_slice(&(bmp_len as u32).to_le_bytes());
+    bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+    bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+    bmp[18..22].copy_from_slice(&w.to_le_bytes());
+    bmp[22..26].copy_from_slice(&h.to_le_bytes());
+    bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+    bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+    bmp[54..].fill(0x88);
+
+    let mut raw = std::fs::read(&img_path).unwrap();
+    let off = 250 * CLUSTER;
+    raw[off..off + bmp.len()].copy_from_slice(&bmp);
+    std::fs::write(&img_path, &raw).unwrap();
+
+    let e = MftEntry {
+        record_no: 999,
+        seq: 0,
+        is_dir: false,
+        name: "big.bmp".to_string(),
+        namespace: 0,
+        parent_record: 0,
+        parent_seq: 0,
+        full_path: "big.bmp".to_string(),
+        size: bmp.len() as u64,
+        allocated: bmp.len() as u64,
+        created: 0,
+        modified: 0,
+        accessed: 0,
+        file_flags: 0,
+        resident: false,
+        resident_data: Vec::new(),
+        runs: Vec::new(),
+        start_vcn: 0,
+        data_compressed: false,
+        data_encrypted: false,
+        deleted: true,
+        compression_unit: 0,
+        clusters_free: Some(true),
+        byte_start: Some(off as u64),
+        byte_len: bmp.len() as u64,
+    };
+
+    let (pv, decoded, err) =
+        preview::load_preview_entry(img_path.to_str().unwrap(), &e, true).expect("load_preview_entry");
+    assert!(err.is_none(), "unexpected decode err: {:?}", err);
+    let (dw, dh, _) = decoded.expect("image must decode");
+    assert_eq!((dw, dh), (200, 120));
+    assert_eq!(pv.bytes.len(), preview::PREVIEW_MAX);
+    assert!(pv.truncated);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lznt1_compressed_ntfs_recovery_roundtrip() {
+    // Build a synthetic LZNT1 compressed stream: one compressed chunk decoding to 4096 bytes of 'A'.
+    // Chunk: flags=0x02 (token0 literal 'A', token1 back-ref disp=1, len=4095)
+    // Wait: at rel=1, disp_bits=4, len_bits=12, max len = 4095+3 = 4098!
+    // token = ((disp - 1) << 12) | (4095 - 3) = 4092 = 0x0FFC
+    let mut comp = vec![0u8; 2]; // header placeholder
+    comp.push(0x02); // bit0=literal, bit1=backref
+    comp.push(b'A');
+    comp.extend_from_slice(&0x0FFCu16.to_le_bytes());
+    let chunk_payload_len = comp.len() - 2;
+    let hdr = 0xB000u16 | ((chunk_payload_len - 1) as u16);
+    comp[0..2].copy_from_slice(&hdr.to_le_bytes());
+    comp.extend_from_slice(&0u16.to_le_bytes()); // end terminator
+
+    let dec = burrowrecover::ntfs::decompress_lznt1(&comp, 4096).expect("decompress ok");
+    assert_eq!(dec.len(), 4096);
+    assert!(dec.iter().all(|&b| b == b'A'));
+
+    // Also test end-to-end compressed recovery via recover_entries (1 real cluster + 15 sparse clusters).
+    let dir = std::env::temp_dir().join(format!("wdr_lznt1_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img_path = dir.join("vol.img");
+    write_image(&img_path);
+    let mut raw = std::fs::read(&img_path).unwrap();
+    let lcn = 350usize;
+    raw[lcn * CLUSTER..lcn * CLUSTER + comp.len()].copy_from_slice(&comp);
+    std::fs::write(&img_path, &raw).unwrap();
+
+    let e = MftEntry {
+        record_no: 500,
+        seq: 1,
+        is_dir: false,
+        name: "compressed.txt".to_string(),
+        namespace: 3,
+        parent_record: 5,
+        parent_seq: 1,
+        full_path: "compressed.txt".to_string(),
+        size: 4096,
+        allocated: 4096,
+        created: 0,
+        modified: 0,
+        accessed: 0,
+        file_flags: 0,
+        resident: false,
+        resident_data: Vec::new(),
+        runs: vec![
+            burrowrecover::ntfs::DataRun { lcn: Some(lcn as u64), clusters: 1 },
+            burrowrecover::ntfs::DataRun { lcn: None, clusters: 15 },
+        ],
+        start_vcn: 0,
+        data_compressed: true,
+        data_encrypted: false,
+        deleted: true,
+        compression_unit: 4,
+        clusters_free: Some(true),
+        byte_start: None,
+        byte_len: 0,
+    };
+    let cancel = AtomicBool::new(false);
+    let rep = recover::recover_entries(
+        img_path.to_str().unwrap(),
+        &[e],
+        &dir.join("out"),
+        false,
+        &recover::RecoverOptions::default(),
+        &cancel,
+        &|_| {},
+    )
+    .expect("compressed recover ok");
+    assert_eq!(rep.files.len(), 1);
+    let got = std::fs::read(&rep.files[0].path).unwrap();
+    assert_eq!(got.len(), 4096);
+    assert!(got.iter().all(|&b| b == b'A'));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

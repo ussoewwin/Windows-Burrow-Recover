@@ -80,7 +80,7 @@ SalvageUtf16=true          # also search the UTF-16LE encoding of the keyword
 NameConflict=rename        # rename / skip / overwrite / older / smaller / bigger
 SkipBadFiles=false         # skip files containing bad sectors
 BadFill=00                 # bad-sector fill byte: 00 or FF
-ImageOut=D:ecoveredolume.img  # default image file path (Disk tools tab)
+ImageOut=D:\recovered\volume.img  # default image file path (Disk tools tab)
 ```
 
 ---

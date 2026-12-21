@@ -99,6 +99,8 @@ pub struct CarveResult {
     /// Signature matches whose start cluster is in use ($Bitmap): counted,
     /// not validated and not kept.
     pub in_use: usize,
+    /// Unreadable sub-chunks encountered and zero-filled during scanning.
+    pub bad_chunks: u64,
 }
 
 /// All runs of clusters whose $Bitmap bit is 0 (free).
@@ -307,7 +309,14 @@ impl TermIndex {
                 }
             }
             if caching {
-                self.add_range(from, read_end);
+                let safe_end = if got < want {
+                    read_end
+                } else {
+                    read_end.saturating_sub(n.saturating_sub(1))
+                };
+                if safe_end > from {
+                    self.add_range(from, safe_end);
+                }
             }
             let keep = ((n - 1) as usize).min(combined.len());
             tail = combined[combined.len() - keep..].to_vec();
@@ -435,6 +444,18 @@ fn zip_size(
         return None;
     }
     let comment = u16::from_le_bytes([e[20], e[21]]) as u64;
+    let cd_size = u32::from_le_bytes([e[12], e[13], e[14], e[15]]) as u64;
+    let cd_off = u32::from_le_bytes([e[16], e[17], e[18], e[19]]) as u64;
+    if cd_size > 0 && cd_size != 0xFFFF_FFFF && cd_off != 0xFFFF_FFFF {
+        let cd_abs = abs.checked_add(cd_off)?;
+        if cd_abs.checked_add(cd_size)? != eocd {
+            return None;
+        }
+        let cd_sig = read_at_ctx(vol, cd_abs, 4, chunk, chunk_abs)?;
+        if &cd_sig[0..4] != b"PK\x01\x02" {
+            return None;
+        }
+    }
     let end = eocd.checked_add(22)?.checked_add(comment)?;
     if end <= abs || end - abs > max_size {
         return None;
@@ -480,10 +501,65 @@ fn jpg_size(
     chunk_abs: u64,
     terms: &mut TermCache,
 ) -> Option<u64> {
+    let volume_end = if vol.size > 0 { vol.size } else { u64::MAX };
+    let limit = abs.saturating_add(max_size).min(volume_end);
+    // Walk JPEG marker segments up to SOS (0xDA) so EXIF thumbnails embedded
+    // inside APP1 (0xE1) do not trigger a premature match on their own FF D9.
+    let mut pos = abs.checked_add(2)?;
+    let mut sos_scan_from: Option<u64> = None;
+    for _ in 0..4096 {
+        if pos.saturating_add(2) > limit {
+            return None;
+        }
+        let b0 = read_at_ctx(vol, pos, 1, chunk, chunk_abs)?[0];
+        if b0 != 0xFF {
+            return None;
+        }
+        // Skip optional 0xFF fill bytes.
+        let mut marker = 0xFFu8;
+        while marker == 0xFF {
+            pos = pos.checked_add(1)?;
+            if pos >= limit {
+                return None;
+            }
+            marker = read_at_ctx(vol, pos, 1, chunk, chunk_abs)?[0];
+        }
+        pos = pos.checked_add(1)?;
+        match marker {
+            0xD9 => {
+                let total = pos.checked_sub(abs)?;
+                return if (4..=max_size).contains(&total) {
+                    Some(total)
+                } else {
+                    None
+                };
+            }
+            0x00 | 0xD8 => return None,
+            0x01 | 0xD0..=0xD7 => continue,
+            0xDA => {
+                let lb = read_at_ctx(vol, pos, 2, chunk, chunk_abs)?;
+                let seg_len = u16::from_be_bytes([lb[0], lb[1]]) as u64;
+                if seg_len < 2 {
+                    return None;
+                }
+                sos_scan_from = Some(pos.checked_add(seg_len)?);
+                break;
+            }
+            _ => {
+                let lb = read_at_ctx(vol, pos, 2, chunk, chunk_abs)?;
+                let seg_len = u16::from_be_bytes([lb[0], lb[1]]) as u64;
+                if seg_len < 2 {
+                    return None;
+                }
+                pos = pos.checked_add(seg_len)?;
+            }
+        }
+    }
+    let from = sos_scan_from?;
     let e = find_forward_ctx(
         vol,
-        abs + 3,
-        max_size,
+        from,
+        limit.saturating_sub(from),
         cancel,
         chunk,
         chunk_abs,
@@ -509,28 +585,66 @@ fn pdf_size(
     if !v[0].is_ascii_digit() {
         return None;
     }
-    let e = find_forward_ctx(
-        vol,
-        abs + 5,
-        max_size,
-        cancel,
-        chunk,
-        chunk_abs,
-        &mut terms.pdf_eof,
-    )?;
-    let mut end = e.checked_add(5)?;
-    if let Some(b1) = read_at_ctx(vol, end, 1, chunk, chunk_abs) {
-        if b1[0] == b'\r' {
-            end += 1;
-            if let Some(b2) = read_at_ctx(vol, end, 1, chunk, chunk_abs) {
-                if b2[0] == b'\n' {
-                    end += 1;
+    let volume_end = if vol.size > 0 { vol.size } else { u64::MAX };
+    let limit = abs.saturating_add(max_size).min(volume_end);
+    let mut search_from = abs + 5;
+    let mut last_end: Option<u64> = None;
+    for _ in 0..64 {
+        let e = find_forward_ctx(
+            vol,
+            search_from,
+            limit.saturating_sub(search_from),
+            cancel,
+            chunk,
+            chunk_abs,
+            &mut terms.pdf_eof,
+        )?;
+        let mut end = e.checked_add(5)?;
+        if let Some(b1) = read_at_ctx(vol, end, 1, chunk, chunk_abs) {
+            if b1[0] == b'\r' {
+                end += 1;
+                if let Some(b2) = read_at_ctx(vol, end, 1, chunk, chunk_abs) {
+                    if b2[0] == b'\n' {
+                        end += 1;
+                    }
+                }
+            } else if b1[0] == b'\n' {
+                end += 1;
+            }
+        }
+        if end <= abs || end - abs > max_size {
+            break;
+        }
+        last_end = Some(end);
+        // Check for an incremental PDF update right after `%%EOF`.
+        let mut peek_pos = end;
+        let mut is_update = false;
+        if let Some(peek) = read_at_ctx(vol, peek_pos, 32.min(limit.saturating_sub(peek_pos) as usize), chunk, chunk_abs) {
+            let mut skip = 0usize;
+            while skip < peek.len() && matches!(peek[skip], b' ' | b'\t' | b'\r' | b'\n') {
+                skip += 1;
+            }
+            if skip < peek.len() {
+                let tail = &peek[skip..];
+                if tail.starts_with(b"%PDF-") {
+                    break;
+                }
+                if tail.starts_with(b"xref")
+                    || tail.starts_with(b"%")
+                    || (tail[0].is_ascii_digit()
+                        && tail.windows(4).any(|w| w == b" obj"))
+                {
+                    peek_pos = end + skip as u64;
+                    is_update = true;
                 }
             }
-        } else if b1[0] == b'\n' {
-            end += 1;
         }
+        if !is_update {
+            break;
+        }
+        search_from = peek_pos;
     }
+    let end = last_end?;
     if end <= abs || end - abs > max_size {
         return None;
     }
@@ -1080,6 +1194,7 @@ pub fn carve_runs(
             total_found: 0,
             truncated: false,
             in_use: 0,
+            bad_chunks: 0,
         });
     }
     let threads = std::thread::available_parallelism()
@@ -1093,6 +1208,7 @@ pub fn carve_runs(
     let found_count = AtomicUsize::new(0);
     let in_use_count = AtomicUsize::new(0);
     let recorded_count = AtomicUsize::new(0);
+    let bad_chunks_count = AtomicU64::new(0);
     let finished = AtomicUsize::new(0);
 
     // User-defined file types (filetypes.txt), snapshotted for this pass.
@@ -1144,15 +1260,42 @@ pub fn carve_runs(
                             total_read += look.min(vol_size - (abs_start + len));
                         }
                         let mut buf = vec![0u8; total_read as usize];
-                        let got = vol.read_at(abs_start, &mut buf).map_err(|e| {
-                            format!("読み取りエラー (offset={}): {}", abs_start, e)
-                        })?;
-                        if (got as u64) < len {
-                            return Err(format!(
-                                "読み取りが途中で終了しました (offset={}, got={}/{})",
-                                abs_start, got, len
-                            ));
-                        }
+                        let got = match vol.read_at(abs_start, &mut buf) {
+                            Ok(g) if (g as u64) >= len => g,
+                            _ => {
+                                // Bad-sector fallback: read in 64 KiB sub-chunks with
+                                // retries and alternate paths; zero-fill unreadable ones.
+                                let sub = 64 * 1024usize;
+                                let mut off = 0usize;
+                                while off < buf.len() {
+                                    if cancel.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    let take = sub.min(buf.len() - off);
+                                    let slice = &mut buf[off..off + take];
+                                    let pos = abs_start + off as u64;
+                                    let mut ok = false;
+                                    for _ in 0..2 {
+                                        if let Ok(n) = vol.read_at(pos, slice) {
+                                            if n == take {
+                                                ok = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if ok {
+                                        let _ = vol.try_alternates(pos, slice, unit as usize);
+                                    } else {
+                                        slice.fill(0);
+                                        if vol.try_alternates(pos, slice, unit as usize).is_none() {
+                                            bad_chunks_count.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                    }
+                                    off += take;
+                                }
+                                buf.len()
+                            }
+                        };
                         let buf = &buf[..got];
                         terms.set_chunk(abs_start, abs_start + got as u64);
                         if local_hits.len() < MAX_CARVE_HITS {
@@ -1315,6 +1458,7 @@ pub fn carve_runs(
         total_found,
         truncated,
         in_use,
+        bad_chunks: bad_chunks_count.load(Ordering::Relaxed),
     })
 }
 
@@ -1356,7 +1500,8 @@ pub fn recover_hits(
             e
         )
     })?;
-    let (vol, _fs) = crate::fsdetect::open_any(volume_path)?;
+    let (vol, fs) = crate::fsdetect::open_any(volume_path)?;
+    let cs = fs.unit_size.max(512);
     let total = hits.len();
     let mut report = RecoverReport::default();
     let chunk = 4 * 1024 * 1024u64;
@@ -1385,6 +1530,10 @@ pub fn recover_hits(
             let mut f = File::create(&dest).map_err(|e| format!("{}: {}", dest.display(), e))?;
             let mut remaining = h.size;
             let mut off = h.start;
+            let mut clusters_total = 0u64;
+            let mut clusters_data = 0u64;
+            let mut clusters_ff = 0u64;
+            let mut clusters_zero = 0u64;
             let mut bad_chunks = 0u64;
             let mut alt_reads = 0u64;
             let mut alt_path: Option<String> = None;
@@ -1402,7 +1551,7 @@ pub fn recover_hits(
                     }
                 }
                 if ok {
-                    if let Some(name) = vol.try_alternates(off, &mut buf, 4096) {
+                    if let Some(name) = vol.try_alternates(off, &mut buf, cs as usize) {
                         alt_reads += 1;
                         alt_path = Some(name);
                     }
@@ -1410,11 +1559,30 @@ pub fn recover_hits(
                     for b in buf.iter_mut() {
                         *b = opts.bad_fill;
                     }
-                    if let Some(name) = vol.try_alternates(off, &mut buf, 4096) {
+                    if let Some(name) = vol.try_alternates(off, &mut buf, cs as usize) {
                         alt_reads += 1;
                         alt_path = Some(name);
                     } else {
                         bad_chunks += 1;
+                    }
+                }
+                let mut coff = 0usize;
+                let csz = cs as usize;
+                while coff + csz <= n {
+                    clusters_total += 1;
+                    match crate::recover::classify_cluster(&buf[coff..coff + csz]) {
+                        0 => clusters_data += 1,
+                        1 => clusters_ff += 1,
+                        _ => clusters_zero += 1,
+                    }
+                    coff += csz;
+                }
+                if coff < n {
+                    clusters_total += 1;
+                    match crate::recover::classify_cluster(&buf[coff..n]) {
+                        0 => clusters_data += 1,
+                        1 => clusters_ff += 1,
+                        _ => clusters_zero += 1,
                     }
                 }
                 f.write_all(&buf)
@@ -1428,10 +1596,10 @@ pub fn recover_hits(
                 path: dest.to_string_lossy().to_string(),
                 size: h.size,
                 resident: false,
-                clusters_total: 0,
-                clusters_data: 0,
-                clusters_ff: 0,
-                clusters_zero: 0,
+                clusters_total,
+                clusters_data,
+                clusters_ff,
+                clusters_zero,
                 bad_chunks,
                 alt_reads,
                 alt_path,
@@ -1462,4 +1630,37 @@ pub fn recover_hits(
         current: String::new(),
     });
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn term_index_does_not_skip_terminator_straddling_4mb_block() {
+        let dir = std::env::temp_dir().join(format!("wdr_term_bnd_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img_path = dir.join("term.img");
+        let block = 4 * 1024 * 1024usize;
+        let mut img = vec![0u8; block + 4096];
+        // First hit well inside the first 4 MiB block.
+        let hit1 = 100usize;
+        img[hit1..hit1 + 4].copy_from_slice(b"IEND");
+        // Second hit straddling the exact 4 MiB boundary (bytes block-2..block+2).
+        let hit2 = block - 2;
+        img[hit2..hit2 + 4].copy_from_slice(b"IEND");
+        std::fs::write(&img_path, &img).unwrap();
+
+        let vol = Volume::open(img_path.to_str().unwrap()).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut idx = TermIndex::new(b"IEND");
+        let f1 = idx.find(&vol, 0, img.len() as u64, &cancel, &[]);
+        assert_eq!(f1, Some(hit1 as u64));
+        // Now search past hit1: must still find hit2 across the 4 MiB boundary.
+        let f2 = idx.find(&vol, (hit1 + 4) as u64, img.len() as u64, &cancel, &[]);
+        assert_eq!(f2, Some(hit2 as u64), "straddling terminator must not be dropped");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -137,7 +137,43 @@ pub fn salvage_volume(
                 }
                 let n = chunk.min(run_bytes - done);
                 let mut buf = vec![0u8; n as usize];
-                vol.read_exact_at(base + done, &mut buf)?;
+                let mut ok = false;
+                for _ in 0..3 {
+                    if vol.read_exact_at(base + done, &mut buf).is_ok() {
+                        ok = true;
+                        break;
+                    }
+                }
+                if ok {
+                    let _ = vol.try_alternates(base + done, &mut buf, unit as usize);
+                } else {
+                    let sub = 64 * 1024usize;
+                    let mut off = 0usize;
+                    while off < buf.len() {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err(CANCELLED.to_string());
+                        }
+                        let take = sub.min(buf.len() - off);
+                        let slice = &mut buf[off..off + take];
+                        let pos = base + done + off as u64;
+                        let mut s_ok = false;
+                        for _ in 0..2 {
+                            if let Ok(r) = vol.read_at(pos, slice) {
+                                if r == take {
+                                    s_ok = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if s_ok {
+                            let _ = vol.try_alternates(pos, slice, unit as usize);
+                        } else {
+                            slice.fill(0);
+                            let _ = vol.try_alternates(pos, slice, unit as usize);
+                        }
+                        off += take;
+                    }
+                }
                 let chunk_start = base + done;
                 let comb_base = chunk_start.saturating_sub(tail.len() as u64);
                 let mut combined = Vec::with_capacity(tail.len() + buf.len());

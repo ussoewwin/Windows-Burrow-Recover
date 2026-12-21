@@ -3,7 +3,7 @@
 //! `Volume::open` / `fsdetect::open_any` accept image file paths.
 //!
 //! Bad chunks are retried 3 times, then re-read through the alternate raw
-//! paths, and finally filled with 0x00 and counted (`bad_chunks`), so a
+//! paths, and finally filled with `bad_fill` and counted (`bad_chunks`), so a
 //! failing drive still yields an image of everything readable.
 
 use std::fs::File;
@@ -32,20 +32,28 @@ pub fn create_image(
     volume_path: &str,
     out_path: &Path,
     range: Option<(u64, u64)>,
+    bad_fill: u8,
     cancel: &AtomicBool,
     progress: &dyn Fn(ImageProgress),
 ) -> Result<ImageReport, String> {
     let t0 = Instant::now();
-    let (vol, fs) = crate::fsdetect::open_any(volume_path)?;
-    let vol_size = if fs.volume_size > 0 {
-        fs.volume_size
-    } else if vol.limit > 0 {
-        // Range target (`path@offset+size`) with an unrecognized filesystem:
-        // the explicit range length is the object size, never the whole disk.
-        vol.limit
+    let mut vol = crate::volume::Volume::open(volume_path)?;
+    let mut unit = 4096u64;
+    let mut detected_size = 0u64;
+    if let Ok(fs) = crate::fsdetect::detect(&vol) {
+        vol.set_alignment(fs.sector_size as u64);
+        unit = fs.unit_size.max(512);
+        detected_size = fs.volume_size;
+    }
+    let vol_size = if vol.limit > 0 {
+        vol.total_length().unwrap_or(vol.limit)
+    } else if detected_size > 0 {
+        detected_size
     } else {
         vol.total_length().unwrap_or(0)
     };
+    vol.set_size(vol_size);
+    vol.enable_alternates();
     let (start, total) = match range {
         Some((o, l)) => (o, l.min(vol_size.saturating_sub(o))),
         None => (0, vol_size),
@@ -82,13 +90,14 @@ pub fn create_image(
             }
         }
         if ok {
-            let _ = vol.try_alternates(pos, &mut buf, fs.unit_size.max(512) as usize);
+            let _ = vol.try_alternates(pos, &mut buf, unit as usize);
         } else {
             for b in buf.iter_mut() {
-                *b = 0;
+                *b = bad_fill;
             }
-            let _ = vol.try_alternates(pos, &mut buf, fs.unit_size.max(512) as usize);
-            bad_chunks += 1;
+            if vol.try_alternates(pos, &mut buf, unit as usize).is_none() {
+                bad_chunks += 1;
+            }
         }
         out.write_all(&buf)
             .map_err(|e| format!("書き込みエラー: {}", e))?;

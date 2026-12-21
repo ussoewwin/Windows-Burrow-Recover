@@ -8,6 +8,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
 
+const DRIVE_REMOVABLE: u32 = 2;
 const DRIVE_FIXED: u32 = 3;
 
 #[derive(Clone, Debug)]
@@ -18,6 +19,14 @@ pub struct DriveInfo {
     pub fs: String,
     pub total: u64,
     pub free: u64,
+    pub removable: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PhysicalDriveInfo {
+    pub index: u32,
+    pub device: String,
+    pub size: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -47,9 +56,10 @@ pub fn enumerate_fixed_drives() -> Vec<DriveInfo> {
         let root = format!("{}:\\", letter_char);
         let wroot = to_wide(&root);
         let dtype = unsafe { GetDriveTypeW(wroot.as_ptr()) };
-        if dtype != DRIVE_FIXED {
+        if dtype != DRIVE_FIXED && dtype != DRIVE_REMOVABLE {
             continue;
         }
+        let removable = dtype == DRIVE_REMOVABLE;
         let mut free_avail: u64 = 0;
         let mut total: u64 = 0;
         let mut total_free: u64 = 0;
@@ -61,15 +71,12 @@ pub fn enumerate_fixed_drives() -> Vec<DriveInfo> {
                 &mut total_free as *mut u64,
             )
         };
-        if ok == 0 || total == 0 {
-            continue;
-        }
         let mut vol_name = [0u16; 261];
         let mut fs_name = [0u16; 261];
         let mut serial: u32 = 0;
         let mut max_comp: u32 = 0;
         let mut flags: u32 = 0;
-        unsafe {
+        let vol_ok = unsafe {
             GetVolumeInformationW(
                 wroot.as_ptr(),
                 vol_name.as_mut_ptr(),
@@ -79,17 +86,52 @@ pub fn enumerate_fixed_drives() -> Vec<DriveInfo> {
                 &mut flags as *mut u32,
                 fs_name.as_mut_ptr(),
                 fs_name.len() as u32,
-            );
+            )
+        };
+        if ok == 0 || total == 0 {
+            let dev = format!(r"\\.\{}:", letter_char);
+            match crate::volume::Volume::open(&dev) {
+                Ok(v) => {
+                    total = v.total_length().unwrap_or(0);
+                    if total == 0 && vol_ok == 0 {
+                        continue;
+                    }
+                }
+                Err(_) if vol_ok == 0 => continue,
+                Err(_) => {}
+            }
         }
         let _ = free_avail;
+        let fs_str = from_wide(&fs_name);
         out.push(DriveInfo {
             letter: format!("{}:", letter_char),
             root,
             label: from_wide(&vol_name),
-            fs: from_wide(&fs_name),
+            fs: if fs_str.is_empty() {
+                "RAW".to_string()
+            } else {
+                fs_str
+            },
             total,
             free: total_free,
+            removable,
         });
+    }
+    out
+}
+
+/// Probe `\\.\PhysicalDrive0`..`\\.\PhysicalDrive15` for accessible raw disks.
+pub fn enumerate_physical_drives() -> Vec<PhysicalDriveInfo> {
+    let mut out = Vec::new();
+    for idx in 0..16u32 {
+        let device = format!(r"\\.\PhysicalDrive{}", idx);
+        if let Ok(v) = crate::volume::Volume::open(&device) {
+            if let Some(size) = v.total_length() {
+                if size > 0 {
+                    out.push(PhysicalDriveInfo { index: idx, device, size });
+                }
+            }
+        }
     }
     out
 }

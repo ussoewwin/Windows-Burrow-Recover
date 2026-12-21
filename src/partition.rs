@@ -198,7 +198,7 @@ fn check_candidates(buf: &[u8], abs_start: u64, hits: &mut Vec<PartitionHit>, to
     for p in memchr_iter(0x53, buf) {
         if p + 1 < n && buf[p + 1] == 0xEF && p >= 0x438 {
             let rel = p - 0x438; // fs start
-            if (rel as u64) % 512 == 0 && rel + 1024 + 0x38 + 2 <= n {
+            if (abs_start + rel as u64) % 512 == 0 && rel + 1024 + 0x38 + 2 <= n {
                 let sb = rel + 1024;
                 let inodes = le32(buf, sb);
                 let blocks = le32(buf, sb + 4) as u64;
@@ -217,6 +217,107 @@ fn check_candidates(buf: &[u8], abs_start: u64, hits: &mut Vec<PartitionHit>, to
 fn fixup_hits(hits: &mut Vec<PartitionHit>) {
     hits.sort_by_key(|h| h.offset);
     hits.dedup_by(|a, b| a.offset == b.offset && a.source == b.source);
+}
+
+fn parse_gpt(
+    vol: &Volume,
+    hdr_off: u64,
+    sector_size: u64,
+    hits: &mut Vec<PartitionHit>,
+) -> bool {
+    let mut hdr = vec![0u8; 512];
+    let ok = vol
+        .read_at(hdr_off, &mut hdr)
+        .map(|n| n >= 92 && &hdr[0..8] == b"EFI PART")
+        .unwrap_or(false);
+    if !ok {
+        return false;
+    }
+    let part_lba = le64(&hdr, 72);
+    let num = le32(&hdr, 80) as u64;
+    let esz = le32(&hdr, 84) as usize;
+    if !(128..=4096).contains(&esz) || num == 0 || num > 4096 {
+        return false;
+    }
+    let mut ents = vec![0u8; esz * num as usize];
+    if !vol
+        .read_at(part_lba.saturating_mul(sector_size), &mut ents)
+        .map(|n| n == ents.len())
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let mut found = false;
+    for i in 0..num as usize {
+        let e = &ents[i * esz..i * esz + esz];
+        if e[0..16].iter().all(|&b| b == 0) {
+            continue;
+        }
+        let first = le64(e, 32);
+        let last = le64(e, 40);
+        if last < first {
+            continue;
+        }
+        let name_bytes = &e[56..128];
+        let mut u16s: Vec<u16> = Vec::new();
+        for ch in name_bytes.chunks_exact(2) {
+            let v = u16::from_le_bytes([ch[0], ch[1]]);
+            if v == 0 {
+                break;
+            }
+            u16s.push(v);
+        }
+        let name = String::from_utf16_lossy(&u16s);
+        hits.push(PartitionHit {
+            offset: first.saturating_mul(sector_size),
+            size: (last - first + 1).saturating_mul(sector_size),
+            kind: "GPT".to_string(),
+            source: "GPT".to_string(),
+            note: format!("entry {}: {}", i + 1, name),
+        });
+        found = true;
+    }
+    found
+}
+
+fn walk_ebr(vol: &Volume, ext_base_lba: u64, hits: &mut Vec<PartitionHit>) {
+    let mut seen = std::collections::HashSet::new();
+    let mut cur_lba = ext_base_lba;
+    let mut idx = 0usize;
+    while idx < 128 && seen.insert(cur_lba) {
+        let mut ebr = vec![0u8; 512];
+        let ok = vol
+            .read_at(cur_lba.saturating_mul(512), &mut ebr)
+            .map(|n| n == 512)
+            .unwrap_or(false);
+        if !ok || ebr[510] != 0x55 || ebr[511] != 0xAA {
+            break;
+        }
+        // Entry 0: logical partition (relative to current EBR).
+        let e0 = &ebr[446..462];
+        let t0 = e0[4];
+        let rel0 = le32(e0, 8) as u64;
+        let sec0 = le32(e0, 12) as u64;
+        if t0 != 0 && sec0 > 0 {
+            idx += 1;
+            hits.push(PartitionHit {
+                offset: cur_lba.saturating_add(rel0).saturating_mul(512),
+                size: sec0.saturating_mul(512),
+                kind: mbr_type_name(t0),
+                source: "MBR".to_string(),
+                note: format!("logical {}: type 0x{:02X}", idx, t0),
+            });
+        }
+        // Entry 1: link to next EBR (relative to extended partition start).
+        let e1 = &ebr[462..478];
+        let t1 = e1[4];
+        let rel1 = le32(e1, 8) as u64;
+        if (t1 == 0x05 || t1 == 0x0F) && rel1 > 0 {
+            cur_lba = ext_base_lba.saturating_add(rel1);
+        } else {
+            break;
+        }
+    }
 }
 
 /// Scan `volume_path` (disk, volume, image or a range path) for partitions.
@@ -239,7 +340,7 @@ pub fn scan_partitions(
 
     let mut hits: Vec<PartitionHit> = Vec::new();
 
-    // ---- 1) MBR partition table (LBA 0, entries at 446)
+    // ---- 1) MBR partition table (LBA 0, entries at 446) + EBR chain
     let mut sec0 = vec![0u8; 512];
     if vol.read_at(0, &mut sec0).map(|n| n == 512).unwrap_or(false) {
         if sec0[510] == 0x55 && sec0[511] == 0xAA {
@@ -256,72 +357,42 @@ pub fn scan_partitions(
                         source: "MBR".to_string(),
                         note: format!("entry {}: type 0x{:02X}", i + 1, ptype),
                     });
+                    if ptype == 0x05 || ptype == 0x0F {
+                        walk_ebr(&vol, lba, &mut hits);
+                    }
                 }
             }
         }
     }
 
-    // ---- 2) GPT header at LBA 1
-    let mut hdr = vec![0u8; 512];
-    if vol
-        .read_at(512, &mut hdr)
-        .map(|n| n >= 92 && &hdr[0..8] == b"EFI PART")
-        .unwrap_or(false)
-    {
-        let part_lba = le64(&hdr, 72);
-        let num = le32(&hdr, 80) as u64;
-        let esz = le32(&hdr, 84) as usize;
-        if esz >= 128 && esz <= 4096 && num > 0 && num <= 4096 {
-            let mut ents = vec![0u8; esz * num as usize];
-            if vol.read_at(part_lba.saturating_mul(512), &mut ents).map(|n| n == ents.len()).unwrap_or(false) {
-                for i in 0..num as usize {
-                    let e = &ents[i * esz..i * esz + esz];
-                    if e[0..16].iter().all(|&b| b == 0) {
-                        continue;
-                    }
-                    let first = le64(e, 32);
-                    let last = le64(e, 40);
-                    if last < first {
-                        continue;
-                    }
-                    let name_bytes = &e[56..128];
-                    let mut u16s: Vec<u16> = Vec::new();
-                    for ch in name_bytes.chunks_exact(2) {
-                        let v = u16::from_le_bytes([ch[0], ch[1]]);
-                        if v == 0 {
-                            break;
-                        }
-                        u16s.push(v);
-                    }
-                    let name = String::from_utf16_lossy(&u16s);
-                    hits.push(PartitionHit {
-                        offset: first.saturating_mul(512),
-                        size: (last - first + 1).saturating_mul(512),
-                        kind: "GPT".to_string(),
-                        source: "GPT".to_string(),
-                        note: format!("entry {}: {}", i + 1, name),
-                    });
-                }
-            }
-        }
+    // ---- 2) GPT header (512 B primary, 4096 B primary, backup GPT fallback)
+    let mut got_gpt = parse_gpt(&vol, 512, 512, &mut hits);
+    if !got_gpt && total >= 8192 {
+        got_gpt = parse_gpt(&vol, 4096, 4096, &mut hits);
+    }
+    if !got_gpt && total >= 512 {
+        got_gpt = parse_gpt(&vol, total - 512, 512, &mut hits);
+    }
+    if !got_gpt && total >= 4096 {
+        let _ = parse_gpt(&vol, total - 4096, 4096, &mut hits);
     }
 
-    // ---- 3) signature scan over the whole object
+    // ---- 3) signature scan over the whole object (with overlap for boundaries)
     let chunk = 8 * 1024 * 1024usize;
+    let overlap = 64 * 1024usize;
     let mut pos = 0u64;
-    let mut buf = vec![0u8; chunk];
+    let mut buf = vec![0u8; chunk + overlap];
     while pos < total {
         if cancel.load(Ordering::Relaxed) {
-            break;
+            return Err(crate::scan::CANCELLED.to_string());
         }
-        let want = chunk.min((total - pos) as usize);
+        let step = (chunk as u64).min(total - pos) as usize;
+        let want = (step + overlap).min((total - pos) as usize);
         let got = vol.read_at(pos, &mut buf[..want]).unwrap_or(0);
-        if got == 0 {
-            pos += want as u64;
-            continue;
+        if got > 0 {
+            check_candidates(&buf[..got], pos, &mut hits, total);
         }
-        check_candidates(&buf[..got], pos, &mut hits, total);
-        pos += want as u64;
+        pos += step as u64;
         progress(PartitionProgress { done: pos.min(total), total, found: hits.len() });
     }
     fixup_hits(&mut hits);
