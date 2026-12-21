@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="logo.png" alt="DataRecover" width="220" height="220" />
+  <img src="logo.png" alt="BurrowRecover" width="220" height="220" />
 </p>
 
-<h1 align="center">DataRecover</h1>
+<h1 align="center">BurrowRecover</h1>
 
 <p align="center">
   <strong>An open-source Windows deleted-file recovery utility written in Rust — NTFS $MFT recovery, TRIM-aware raw reads, live fragment salvage, signature carving, and Volume Shadow Copy sources, with a six-language GUI.</strong>
@@ -14,7 +14,7 @@
 
 - **Single native executable**: Built with Rust + `eframe` / `egui` (OpenGL glow). No .NET runtime, Python, or external DLLs. A `requireAdministrator` manifest requests elevation at launch so raw volume access works immediately (a fallback "restart as administrator" button is also present).
 - **TRIM-aware raw volume reads**: Every cluster of a deleted file is read from the raw volume (`\\.\D:`) regardless of the `$Bitmap` state — free, partly reused, or TRIM-affected. Nothing is skipped because the volume reports the space as unused.
-- **Multi-path raw readers**: Besides the buffered volume handle, `DataRecover` opens an unbuffered `FILE_FLAG_NO_BUFFERING` handle and a `\\.\\PhysicalDriveN` handle mapped through `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`. Any region that comes back fully erased (0x00 / 0xFF) is re-read through every alternate path and the path returning the most data clusters is kept; the log reports when an alternate path improved a read.
+- **Multi-path raw readers**: Besides the buffered volume handle, `BurrowRecover` opens an unbuffered `FILE_FLAG_NO_BUFFERING` handle and a `\\.\\PhysicalDriveN` handle mapped through `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`. Any region that comes back fully erased (0x00 / 0xFF) is re-read through every alternate path and the path returning the most data clusters is kept; the log reports when an alternate path improved a read.
 - **Non-NTFS filesystems** (`src/fsdetect.rs`, `src/fsother.rs`): automatic detection from the boot sector / superblock and deleted-file recovery for **FAT12/16/32** (8.3 + LFN directory entries, deleted entries and deleted directories, subdirectory walk, FAT chain with contiguous fallback), **exFAT** (directory entry sets including deleted InUse-bit sets, stream first cluster + data length, FAT chain with contiguous fallback), **Ext2/3/4** (deleted inode scan by dtime, direct + single/double/triple indirect block mapping with sparse runs, directory-entry name/path lookup), and **HFS / HFS+ / HFSX, APFS, UFS, ReFS** via whole-volume Known File Types raw file search (raw hits are listed as deleted entries and recovered through the same engine). Carving and fragment salvage also work on any detected filesystem (whole volume when no $Bitmap is available).
 - **NTFS $MFT recovery** (`src/ntfs.rs`, `src/scan.rs`, `src/recover.rs`):
   - Reads the boot sector and walks the fragmented `$MFT` runlist itself (64-bit offsets, sector-aligned raw reads).
@@ -46,7 +46,7 @@ Custom title bar with mascot icon, pill navigation, target volume selector, scan
 
 ## Usage
 
-1. Start `DataRecover.exe` and accept the elevation prompt.
+1. Start `BurrowRecover.exe` and accept the elevation prompt.
 2. **MFT Recovery** tab: choose the target volume (`D:` etc.) or a shadow copy, then click **Start scan**.
 3. Filter / sort the deleted entries (wildcard masks such as `*.jpg;*.docx` work), tick the files to recover, select an output folder on **another** volume (a warning is shown if it is the same volume) and click **Recover selected**.
 4. Read the log: each recovered file reports its data survival rate and the number of data / 0xFF / 0x00 clusters read.
@@ -88,7 +88,7 @@ SalvageUtf16=true          # also search the UTF-16LE encoding of the keyword
 build.bat
 ```
 
-`build.bat` sets `RUSTFLAGS=--remap-path-prefix=...` so no local path or user name is embedded in the published binary, runs `cargo build --release`, and copies `target\release\DataRecover.exe` to the repository root as `DataRecover.exe`.
+`build.bat` sets `RUSTFLAGS=--remap-path-prefix=...` so no local path or user name is embedded in the published binary, runs `cargo build --release`, and copies `target\release\BurrowRecover.exe` to the repository root as `BurrowRecover.exe`.
 
 ```sh
 cargo test
@@ -99,7 +99,7 @@ Runs unit tests (`ntfs.rs`, `i18n.rs`) and the end-to-end test (`tests/engine.rs
 Real-volume verification (elevated):
 
 ```bat
-DataRecover.exe --probe D: C:\Temp\probe.txt
+BurrowRecover.exe --probe D: C:\Temp\probe.txt
 ```
 
 Prints `admin=`, `scan_ok` (MFT records, deleted entries), `largest` deleted entry, and recovers the largest deleted non-resident file (no size limit) to `%TEMP%\dr_probe_out` with its cluster classification (data / 0xFF / 0x00, survival rate).

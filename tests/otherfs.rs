@@ -4,9 +4,9 @@
 
 use std::sync::atomic::AtomicBool;
 
-use datarecover::fsdetect::{self, FsKind};
-use datarecover::recover;
-use datarecover::scan::{self, ScanOptions};
+use burrowrecover::fsdetect::{self, FsKind};
+use burrowrecover::recover;
+use burrowrecover::scan::{self, ScanOptions};
 
 fn put_u16(img: &mut [u8], off: usize, v: u16) {
     img[off..off + 2].copy_from_slice(&v.to_le_bytes());

@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use datarecover::app;
+use burrowrecover::app;
 
 /// Window icon embedded from app.ico at compile time.
 const ICON_BYTES: &[u8] = include_bytes!("../app.ico");
@@ -20,9 +20,9 @@ fn load_window_icon() -> Option<egui::IconData> {
 }
 
 fn run_probe(args: &[String]) -> i32 {
-    use datarecover::recover;
-    use datarecover::scan::{self, ScanOptions};
-    use datarecover::winutil;
+    use burrowrecover::recover;
+    use burrowrecover::scan::{self, ScanOptions};
+    use burrowrecover::winutil;
     use std::sync::atomic::AtomicBool;
 
     let vol = args.get(2).cloned().unwrap_or_else(|| "C:".to_string());
@@ -39,7 +39,7 @@ fn run_probe(args: &[String]) -> i32 {
         vol,
         env!("CARGO_PKG_VERSION")
     ));
-    if let Ok((v, _fs)) = datarecover::fsdetect::open_any(&vol) {
+    if let Ok((v, _fs)) = burrowrecover::fsdetect::open_any(&vol) {
         let names = v.alt_readers();
         let tests = v.alt_self_test();
         say(format!("alt_readers={:?} self_test={:?}", names, tests));
@@ -149,7 +149,7 @@ fn main() -> eframe::Result<()> {
         std::process::exit(run_probe(&args));
     }
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("DataRecover")
+        .with_title("BurrowRecover")
         .with_inner_size([1240.0, 820.0])
         .with_min_inner_size([1040.0, 680.0])
         .with_decorations(false)
@@ -162,7 +162,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "DataRecover",
+        "BurrowRecover",
         options,
         Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
     )

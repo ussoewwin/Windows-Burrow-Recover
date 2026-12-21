@@ -1,4 +1,4 @@
-//! DataRecover UI — house style (Obsidian Charcoal + Emerald Teal, custom
+//! BurrowRecover UI — house style (Obsidian Charcoal + Emerald Teal, custom
 //! title bar, pill navigation, footer status, six-language interface).
 
 use std::path::{Path, PathBuf};
@@ -388,7 +388,7 @@ impl App {
         apply_theme(&cc.egui_ctx);
         let logo_img = egui::ColorImage::from_rgba_unmultiplied([256, 256], LOGO_CIRCLE_RGBA);
         let logo_texture = Some(cc.egui_ctx.load_texture(
-            "datarecover_mascot",
+            "burrowrecover_mascot",
             logo_img,
             egui::TextureOptions::LINEAR,
         ));
@@ -1207,7 +1207,7 @@ impl App {
         );
         let drag_resp = ui.interact(
             drag_rect,
-            ui.make_persistent_id("datarecover-titlebar"),
+            ui.make_persistent_id("burrowrecover-titlebar"),
             Sense::click_and_drag(),
         );
         if drag_resp.drag_started() || drag_resp.dragged() {

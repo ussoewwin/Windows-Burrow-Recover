@@ -5,10 +5,10 @@
 
 use std::sync::atomic::AtomicBool;
 
-use datarecover::carve;
-use datarecover::recover;
-use datarecover::salvage::{self, SalvageOptions};
-use datarecover::scan::{self, MftEntry, ScanOptions};
+use burrowrecover::carve;
+use burrowrecover::recover;
+use burrowrecover::salvage::{self, SalvageOptions};
+use burrowrecover::scan::{self, MftEntry, ScanOptions};
 
 const SECTOR: usize = 512;
 const CLUSTER: usize = 4096;

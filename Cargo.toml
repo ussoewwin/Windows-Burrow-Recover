@@ -1,5 +1,5 @@
 [package]
-name = "datarecover"
+name = "burrowrecover"
 version = "1.0.0"
 edition = "2021"
 description = "Open-source Windows deleted-file recovery: NTFS MFT scan, SSD TRIM-aware raw reads, live fragment salvage and carving"
@@ -7,7 +7,7 @@ license = "MIT"
 authors = ["ussoewwin"]
 
 [[bin]]
-name = "DataRecover"
+name = "BurrowRecover"
 path = "src/main.rs"
 
 [dependencies]

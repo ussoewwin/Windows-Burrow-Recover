@@ -1,4 +1,4 @@
-// Internationalization tables for DataRecover (6 languages: Japanese, English,
+// Internationalization tables for BurrowRecover (6 languages: Japanese, English,
 // Simplified Chinese, Traditional Chinese, French, Spanish).
 
 pub type Lang = usize;
@@ -160,7 +160,7 @@ fn table_for(lang: Lang) -> &'static [(&'static str, &'static str)] {
 }
 
 const JA: &[(&str, &str)] = &[
-    ("AppTitle", "DataRecover"),
+    ("AppTitle", "BurrowRecover"),
     ("NavMft", "ファイル復元"),
     ("NavCarve", "カービング / 断片サルベージ"),
     ("NavSettings", "設定"),
@@ -315,7 +315,7 @@ const JA: &[(&str, &str)] = &[
 ];
 
 const EN: &[(&str, &str)] = &[
-    ("AppTitle", "DataRecover"),
+    ("AppTitle", "BurrowRecover"),
     ("NavMft", "File Recovery"),
     ("NavCarve", "Carving / Fragment Salvage"),
     ("NavSettings", "Settings"),
@@ -470,7 +470,7 @@ const EN: &[(&str, &str)] = &[
 ];
 
 const CS: &[(&str, &str)] = &[
-    ("AppTitle", "DataRecover"),
+    ("AppTitle", "BurrowRecover"),
     ("NavMft", "文件恢复"),
     ("NavCarve", "雕刻 / 片段抢救"),
     ("NavSettings", "设置"),
@@ -625,7 +625,7 @@ const CS: &[(&str, &str)] = &[
 ];
 
 const CT: &[(&str, &str)] = &[
-    ("AppTitle", "DataRecover"),
+    ("AppTitle", "BurrowRecover"),
     ("NavMft", "檔案復原"),
     ("NavCarve", "雕刻 / 片段搶救"),
     ("NavSettings", "設定"),
@@ -780,7 +780,7 @@ const CT: &[(&str, &str)] = &[
 ];
 
 const FR: &[(&str, &str)] = &[
-    ("AppTitle", "DataRecover"),
+    ("AppTitle", "BurrowRecover"),
     ("NavMft", "Récupération de fichiers"),
     ("NavCarve", "Carving / Sauvetage de fragments"),
     ("NavSettings", "Paramètres"),
@@ -935,7 +935,7 @@ const FR: &[(&str, &str)] = &[
 ];
 
 const ES: &[(&str, &str)] = &[
-    ("AppTitle", "DataRecover"),
+    ("AppTitle", "BurrowRecover"),
     ("NavMft", "Recuperación de archivos"),
     ("NavCarve", "Carving / Rescate de fragmentos"),
     ("NavSettings", "Configuración"),
