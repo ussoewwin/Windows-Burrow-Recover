@@ -269,6 +269,17 @@ pub struct App {
     log_lines: Vec<String>,
 }
 
+/// Width of `text` in points when laid out as one unwrapped line.
+/// Rows size their text fields from the labels actually rendered, so a longer
+/// translation never pushes a widget out of the window.
+fn text_width(ctx: &egui::Context, text: &str, font: FontId) -> f32 {
+    ctx.fonts_mut(|f| {
+        f.layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER)
+            .size()
+            .x
+    })
+}
+
 fn put_button(
     ui: &mut egui::Ui,
     rect: Rect,
@@ -2505,7 +2516,7 @@ impl App {
 
     fn ui_mft_tab(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(t(lang, "Target")).color(C_TEXT2));
             let sources = self.source_items();
             let cur_label = sources
@@ -2513,8 +2524,9 @@ impl App {
                 .find(|(_, p)| p == &self.volume_path)
                 .map(|(l, _)| l.clone())
                 .unwrap_or_else(|| t(lang, "CustomPath").to_string());
+            let combo_w = (ui.available_width() - 190.0).clamp(160.0, 430.0);
             egui::ComboBox::from_id_salt("source_combo")
-                .width(430.0)
+                .width(combo_w)
                 .selected_text(cur_label)
                 .show_ui(ui, |ui| {
                     for (label, path) in &sources {
@@ -2538,20 +2550,25 @@ impl App {
             );
         });
         if !self.is_admin {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(t(lang, "AdminBanner")).color(C_AMBER));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 if ui.button(t(lang, "RestartAdmin")).clicked() {
                     match winutil::relaunch_elevated() {
                         Ok(()) => self.log(t(lang, "LogElevateRequest")),
                         Err(e) => self.log(e),
                     }
                 }
+                let banner_w = (ui.available_width() - 4.0).max(80.0);
+                ui.add_sized(
+                    egui::vec2(banner_w, 20.0),
+                    egui::Label::new(RichText::new(t(lang, "AdminBanner")).color(C_AMBER)).wrap(),
+                );
             });
         }
         ui.add_space(2.0);
 
         let idle = !self.busy();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let start = ui.add_enabled(
                 idle,
                 egui::Button::new(RichText::new(t(lang, "ScanStart")).color(C_WHITE))
@@ -2597,7 +2614,7 @@ impl App {
                 .color(C_TEXT2),
             );
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button(t(lang, "SelectAllVisible")).clicked() {
                 for &i in &self.visible {
                     if let Some(c) = self.checked.get_mut(i) {
@@ -2653,7 +2670,8 @@ impl App {
             }
             ui.separator();
             ui.label(RichText::new(t(lang, "OutDir")).color(C_TEXT2));
-            ui.add(egui::TextEdit::singleline(&mut self.out_dir).desired_width(300.0));
+            let out_w = (ui.available_width() - 96.0).clamp(120.0, 300.0);
+            ui.add(egui::TextEdit::singleline(&mut self.out_dir).desired_width(out_w));
             if ui.button(t(lang, "Browse")).clicked() {
                 if let Some(dir) = rfd::FileDialog::new()
                     .set_directory(Path::new(self.out_dir.trim()))
@@ -2669,7 +2687,12 @@ impl App {
             out_dir_letter(&self.out_dir),
         ) {
             if v == o {
-                ui.label(RichText::new(t(lang, "SameVolumeWarn")).color(C_AMBER));
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(t(lang, "SameVolumeWarn")).color(C_AMBER))
+                            .wrap(),
+                    );
+                });
             }
         }
         if let Some(err) = &self.scan_error {
@@ -2688,7 +2711,7 @@ impl App {
         ui.add_space(2.0);
 
         let show_detail = self.detail.map(|i| i < self.entries.len()).unwrap_or(false);
-        let avail_w = ui.available_width();
+        let avail_w = ui.available_width().max(320.0);
         let avail_h = ui.available_height();
         let tree_w = if self.entries.is_empty() {
             0.0
@@ -2844,42 +2867,60 @@ impl App {
 
     fn mft_table(&mut self, ui: &mut egui::Ui) {
         let row_h = 20.0;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.allocate_ui_with_layout(
-                egui::vec2(COL_CHECK, 18.0),
-                Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.set_min_size(egui::vec2(COL_CHECK, 18.0));
-                    ui.label("");
-                },
-            );
-            self.header_cell(ui, "ColName", SortKey::Name, COL_NAME);
-            self.header_cell(ui, "ColPath", SortKey::Path, COL_PATH);
-            self.header_cell(ui, "ColSize", SortKey::Size, COL_SIZE);
-            self.header_cell(ui, "ColModified", SortKey::Modified, COL_DATE);
-            ui.allocate_ui_with_layout(
-                egui::vec2(COL_STATE, 18.0),
-                Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.set_min_size(egui::vec2(COL_STATE, 18.0));
-                    ui.label(RichText::new(t(self.lang, "ColCluster")).strong());
-                },
-            );
-            self.header_cell(ui, "ColRecord", SortKey::Record, COL_REC);
-        });
-        ui.separator();
         let avail_h = (ui.available_height() - 2.0).max(80.0);
-        let n = self.visible.len();
-        egui::ScrollArea::both()
-            .max_height(avail_h)
+        let avail_w = ui.available_width();
+        // Fit the columns to the table width: when the window is narrower than
+        // the natural widths, Name and Path shrink first, and each cell is
+        // clipped to its column, so nothing is drawn outside the table.
+        let fixed = COL_CHECK + COL_SIZE + COL_DATE + COL_STATE + COL_REC + 6.0 * 4.0;
+        let flex = (avail_w - fixed).max(COL_NAME + COL_PATH);
+        let scale = if avail_w - fixed >= COL_NAME + COL_PATH {
+            1.0
+        } else {
+            flex / (COL_NAME + COL_PATH)
+        };
+        let col_name = (COL_NAME * scale).max(80.0);
+        let col_path = (COL_PATH * scale).max(80.0);
+        let table_w = COL_CHECK + col_name + col_path + COL_SIZE + COL_DATE + COL_STATE + COL_REC
+            + 6.0 * 4.0;
+        self.mft_header(ui, col_name, col_path);
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .id_salt("mft_table_vscroll")
+            .max_height((avail_h - 22.0).max(60.0))
             .auto_shrink([false, false])
-            .show_rows(ui, row_h, n, |ui, range| {
+            .show_rows(ui, row_h, self.visible.len(), |ui, range| {
+                ui.set_width(table_w.min(ui.available_width()).max(1.0));
                 for vi in range {
                     let idx = self.visible[vi];
-                    self.ui_entry_row(ui, idx);
+                    self.ui_entry_row(ui, idx, col_name, col_path);
                 }
             });
+    }
+
+    fn mft_header(&mut self, ui: &mut egui::Ui, col_name: f32, col_path: f32) {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.allocate_ui_with_layout(
+            egui::vec2(COL_CHECK, 18.0),
+            Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_size(egui::vec2(COL_CHECK, 18.0));
+                ui.label("");
+            },
+        );
+        self.header_cell(ui, "ColName", SortKey::Name, col_name);
+        self.header_cell(ui, "ColPath", SortKey::Path, col_path);
+        self.header_cell(ui, "ColSize", SortKey::Size, COL_SIZE);
+        self.header_cell(ui, "ColModified", SortKey::Modified, COL_DATE);
+        ui.allocate_ui_with_layout(
+            egui::vec2(COL_STATE, 18.0),
+            Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_size(egui::vec2(COL_STATE, 18.0));
+                ui.label(RichText::new(t(self.lang, "ColCluster")).strong());
+            },
+        );
+        self.header_cell(ui, "ColRecord", SortKey::Record, COL_REC);
     }
 
     fn header_cell(&mut self, ui: &mut egui::Ui, key: &'static str, sort: SortKey, width: f32) {
@@ -2911,7 +2952,7 @@ impl App {
         );
     }
 
-    fn ui_entry_row(&mut self, ui: &mut egui::Ui, idx: usize) {
+    fn ui_entry_row(&mut self, ui: &mut egui::Ui, idx: usize, col_name: f32, col_path: f32) {
         if idx >= self.entries.len() {
             return;
         }
@@ -2932,6 +2973,8 @@ impl App {
             )
         };
         let lang = self.lang;
+        let name_clip = ((col_name / 7.4) as usize).max(4);
+        let path_clip = ((col_path / 7.0) as usize).max(4);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.allocate_ui_with_layout(
@@ -2948,13 +2991,13 @@ impl App {
                 },
             );
             ui.allocate_ui_with_layout(
-                egui::vec2(COL_NAME, 18.0),
+                egui::vec2(col_name, 18.0),
                 Layout::left_to_right(egui::Align::Center),
                 |ui| {
-                    ui.set_min_size(egui::vec2(COL_NAME, 18.0));
+                    ui.set_min_size(egui::vec2(col_name, 18.0));
                     let selected = self.detail == Some(idx);
                     if ui
-                        .selectable_label(selected, clip_str(&name, 22))
+                        .selectable_label(selected, clip_str(&name, name_clip))
                         .clicked()
                     {
                         self.detail = Some(idx);
@@ -2962,11 +3005,11 @@ impl App {
                 },
             );
             ui.allocate_ui_with_layout(
-                egui::vec2(COL_PATH, 18.0),
+                egui::vec2(col_path, 18.0),
                 Layout::left_to_right(egui::Align::Center),
                 |ui| {
-                    ui.set_min_size(egui::vec2(COL_PATH, 18.0));
-                    ui.label(RichText::new(clip_str(&path, 30)).color(C_TEXT2));
+                    ui.set_min_size(egui::vec2(col_path, 18.0));
+                    ui.label(RichText::new(clip_str(&path, path_clip)).color(C_TEXT2));
                 },
             );
             ui.allocate_ui_with_layout(
@@ -3188,7 +3231,7 @@ impl App {
     fn ui_carve_tab(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang;
         let idle = !self.busy();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let start = ui.add_enabled(
                 idle,
                 egui::Button::new(RichText::new(t(lang, "CarveStart")).color(C_WHITE))
@@ -3208,7 +3251,7 @@ impl App {
             ui.add(egui::DragValue::new(&mut self.carve_max_mb).range(1..=8192));
             ui.label(RichText::new(t(lang, "CarveTargets")).color(C_TEXT2));
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(tf(
                     lang,
@@ -3249,7 +3292,8 @@ impl App {
             }
             ui.separator();
             ui.label(RichText::new(t(lang, "OutDir")).color(C_TEXT2));
-            ui.add(egui::TextEdit::singleline(&mut self.out_dir).desired_width(250.0));
+            let out_w = (ui.available_width() - 96.0).clamp(120.0, 250.0);
+            ui.add(egui::TextEdit::singleline(&mut self.out_dir).desired_width(out_w));
             if ui.button(t(lang, "Browse")).clicked() {
                 if let Some(dir) = rfd::FileDialog::new()
                     .set_directory(Path::new(self.out_dir.trim()))
@@ -3265,7 +3309,12 @@ impl App {
             out_dir_letter(&self.out_dir),
         ) {
             if v == o {
-                ui.label(RichText::new(t(lang, "SameVolumeWarn")).color(C_AMBER));
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(t(lang, "SameVolumeWarn")).color(C_AMBER))
+                            .wrap(),
+                    );
+                });
             }
         }
         if (self.carving || self.recovering) && !self.prog_text.is_empty() {
@@ -3282,20 +3331,27 @@ impl App {
 
         // ---- live fragment salvage card
         ui.group(|ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(t(lang, "SalvageTitle")).strong().color(C_CYAN));
+            ui.set_width((ui.available_width() - 12.0).max(120.0));
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(t(lang, "SalvageTitle")).strong().color(C_CYAN))
+                        .truncate(),
+                );
             });
-            ui.label(
-                RichText::new(t(lang, "SalvageDesc"))
-                    .color(C_TEXT2)
-                    .size(11.0),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(t(lang, "SalvageDesc"))
+                        .color(C_TEXT2)
+                        .size(11.0),
+                )
+                .wrap(),
             );
             ui.add_space(2.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(t(lang, "SalvageNeedle")).color(C_TEXT2));
+                let needle_w = (ui.available_width() - 430.0).clamp(100.0, 180.0);
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.salvage_needle).desired_width(180.0),
+                    egui::TextEdit::singleline(&mut self.salvage_needle).desired_width(needle_w),
                 );
                 ui.label(RichText::new(t(lang, "SalvagePasses")).color(C_TEXT2));
                 ui.add(egui::DragValue::new(&mut self.salvage_passes).range(1..=20));
@@ -3305,7 +3361,7 @@ impl App {
                 ui.add(egui::DragValue::new(&mut self.salvage_after_kb).range(0..=131072));
                 ui.checkbox(&mut self.salvage_utf16, t(lang, "SalvageUtf16"));
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let start = ui.add_enabled(
                     idle,
                     egui::Button::new(RichText::new(t(lang, "SalvageStart")).color(C_WHITE))
@@ -3332,9 +3388,10 @@ impl App {
                     .color(C_TEXT2),
                 );
                 if self.salvaging && !self.prog_text.is_empty() {
+                    let bar_w = (ui.available_width() - 120.0).clamp(80.0, 260.0);
                     ui.add(
                         egui::ProgressBar::new(self.prog_frac)
-                            .desired_width(260.0)
+                            .desired_width(bar_w)
                             .show_percentage(),
                     );
                     ui.label(RichText::new(&self.prog_text).color(C_TEXT2).size(11.0));
@@ -3345,8 +3402,16 @@ impl App {
 
         // ---- carve hits table
         let row_h = 20.0;
+        let carve_fixed = COL_CHECK + CARVE_COL_KIND + CARVE_COL_OFF + CARVE_COL_SIZE + 4.0 * 4.0;
+        // The name column takes whatever the window leaves after the fixed
+        // columns: the table is never wider than the window, in any language,
+        // and a very narrow window simply shrinks the name column.
+        let carve_name = (ui.available_width() - carve_fixed - 24.0).clamp(0.0, CARVE_COL_NAME);
+        let carve_w = carve_fixed + carve_name;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
+            ui.set_max_width(carve_w);
+            ui.shrink_clip_rect(ui.max_rect());
             ui.allocate_ui_with_layout(
                 egui::vec2(COL_CHECK, 18.0),
                 Layout::left_to_right(egui::Align::Center),
@@ -3380,11 +3445,14 @@ impl App {
                 },
             );
             ui.allocate_ui_with_layout(
-                egui::vec2(CARVE_COL_NAME, 18.0),
+                egui::vec2(carve_name, 18.0),
                 Layout::left_to_right(egui::Align::Center),
                 |ui| {
-                    ui.set_min_size(egui::vec2(CARVE_COL_NAME, 18.0));
-                    ui.label(RichText::new(t(lang, "ColOutName")).strong());
+                    ui.set_min_size(egui::vec2(carve_name, 18.0));
+                    ui.shrink_clip_rect(ui.max_rect());
+                    ui.add(
+                        egui::Label::new(RichText::new(t(lang, "ColOutName")).strong()).truncate(),
+                    );
                 },
             );
         });
@@ -3392,13 +3460,23 @@ impl App {
         let avail_h = (ui.available_height() - 2.0).max(60.0);
         let n = self.carve_hits.len();
         egui::ScrollArea::both()
+            .max_width(ui.available_width())
             .max_height(avail_h)
             .auto_shrink([false, false])
             .show_rows(ui, row_h, n, |ui, range| {
+                // Rows are laid out at the full table width, but the clip stays
+                // at the visible area: columns past the window edge are cut.
+                ui.set_width(carve_w);
+                let visible_w = ui.clip_rect().width().max(1.0);
+                ui.shrink_clip_rect(egui::Rect::from_min_size(
+                    ui.max_rect().min,
+                    egui::vec2(visible_w, ui.max_rect().height()),
+                ));
                 let mut preview_req: Option<CarveHit> = None;
                 for i in range {
                     let hit = self.carve_hits[i].clone();
-                    let (kind, start, size, name) = (hit.kind.clone(), hit.start, hit.size, hit.name.clone());
+                    let (kind, start, size, name) =
+                        (hit.kind.clone(), hit.start, hit.size, hit.name.clone());
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         ui.allocate_ui_with_layout(
@@ -3406,8 +3484,7 @@ impl App {
                             Layout::left_to_right(egui::Align::Center),
                             |ui| {
                                 ui.set_min_size(egui::vec2(COL_CHECK, 18.0));
-                                let mut chk =
-                                    self.carve_checked.get(i).copied().unwrap_or(false);
+                                let mut chk = self.carve_checked.get(i).copied().unwrap_or(false);
                                 if ui.checkbox(&mut chk, "").changed() {
                                     if let Some(c) = self.carve_checked.get_mut(i) {
                                         *c = chk;
@@ -3440,11 +3517,15 @@ impl App {
                             },
                         );
                         ui.allocate_ui_with_layout(
-                            egui::vec2(CARVE_COL_NAME, 18.0),
+                            egui::vec2(carve_name, 18.0),
                             Layout::left_to_right(egui::Align::Center),
                             |ui| {
-                                ui.set_min_size(egui::vec2(CARVE_COL_NAME, 18.0));
-                                if ui.selectable_label(false, clip_str(&name, 44)).clicked() {
+                                ui.set_min_size(egui::vec2(carve_name, 18.0));
+                                let name_clip = ((carve_name - 6.0) / 7.0).max(1.0) as usize;
+                                if ui
+                                    .selectable_label(false, clip_str(&name, name_clip))
+                                    .clicked()
+                                {
                                     preview_req = Some(hit.clone());
                                 }
                             },
@@ -3500,12 +3581,39 @@ impl App {
         let idle = !self.busy();
 
         ui.group(|ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(t(lang, "DiskImageTitle")).strong().color(C_TEXT));
-            ui.label(RichText::new(t(lang, "DiskImageHint")).color(C_TEXT2).size(11.0));
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(t(lang, "DiskImageOut")).color(C_TEXT2));
-                ui.add(egui::TextEdit::singleline(&mut self.image_out).desired_width(420.0));
+            ui.set_width((ui.available_width() - 12.0).max(120.0));
+            ui.label(
+                RichText::new(t(lang, "DiskImageTitle"))
+                    .strong()
+                    .color(C_TEXT),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(t(lang, "DiskImageHint"))
+                        .color(C_TEXT2)
+                        .size(11.0),
+                )
+                .wrap(),
+            );
+            ui.horizontal_wrapped(|ui| {
+                // Text fields take what the row leaves after the label and the
+                // button, measured from the actual text, so no language can push
+                // the button out of the window.
+                // Text fields take what the row leaves after the label and the
+                // button; the widget is capped at the space actually left, so no
+                // language can push the button out of the window.
+                let label_w = ui
+                    .label(RichText::new(t(lang, "DiskImageOut")).color(C_TEXT2))
+                    .rect
+                    .width();
+                let btn_w =
+                    text_width(ui.ctx(), t(lang, "Browse"), FontId::proportional(14.0)) + 30.0;
+                let space = ui.available_width() - btn_w - 8.0;
+                let img_w = (space - label_w).max(60.0).min(420.0);
+                ui.add_sized(
+                    egui::vec2(img_w.min(space.max(60.0)), 20.0),
+                    egui::TextEdit::singleline(&mut self.image_out),
+                );
                 if ui.button(t(lang, "Browse")).clicked() {
                     if let Some(f) = rfd::FileDialog::new()
                         .add_filter("Image", &["img", "dd", "bin"])
@@ -3517,7 +3625,7 @@ impl App {
                     }
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut self.img_resume, t(lang, "ImgResume"));
                 ui.checkbox(&mut self.img_multipass, t(lang, "ImgMultipass"));
                 if !self.image_out.trim().is_empty() && (self.img_resume || self.img_multipass) {
@@ -3529,7 +3637,7 @@ impl App {
                     );
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(
                         idle,
@@ -3575,7 +3683,7 @@ impl App {
         egui::CollapsingHeader::new(t(lang, "RaidTitle"))
             .default_open(false)
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(t(lang, "RaidLevel")).color(C_TEXT2));
                     egui::ComboBox::from_id_salt("raid_level_combo")
                         .selected_text(self.raid_level.label())
@@ -3596,7 +3704,7 @@ impl App {
                     ui.label(RichText::new(t(lang, "RaidStripeKB")).color(C_TEXT2));
                     ui.add(egui::DragValue::new(&mut self.raid_stripe_kb).range(4..=4096));
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.button(t(lang, "RaidAddMember")).clicked() {
                         if let Some(f) = rfd::FileDialog::new().pick_file() {
                             self.raid_members.push(Some(f.to_string_lossy().to_string()));
@@ -3644,15 +3752,19 @@ impl App {
                 if self.bitlocker_target.is_empty() && !self.volume_path.is_empty() {
                     self.bitlocker_target = self.volume_path.clone();
                 }
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(t(lang, "BitLockerVolume")).color(C_TEXT2));
-                    ui.add(egui::TextEdit::singleline(&mut self.bitlocker_target).desired_width(280.0));
+                    let tgt_w = (ui.available_width() - 12.0).clamp(120.0, 280.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.bitlocker_target).desired_width(tgt_w),
+                    );
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(t(lang, "BitLockerPw")).color(C_TEXT2));
+                    let pw_w = (ui.available_width() - 190.0).clamp(120.0, 360.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.bitlocker_pw)
-                            .desired_width(360.0)
+                            .desired_width(pw_w)
                             .hint_text("123456-123456-123456-123456-123456-123456-123456-123456"),
                     );
                     if ui
@@ -3683,10 +3795,12 @@ impl App {
             });
         ui.add_space(6.0);
         ui.group(|ui| {
-            ui.set_width(ui.available_width());
+            ui.set_width((ui.available_width() - 12.0).max(120.0));
             ui.label(RichText::new(t(lang, "DiskPartTitle")).strong().color(C_TEXT));
-            ui.label(RichText::new(t(lang, "DiskPartHint")).color(C_TEXT2).size(11.0));
-            ui.horizontal(|ui| {
+            ui.add(
+                egui::Label::new(RichText::new(t(lang, "DiskPartHint")).color(C_TEXT2).size(11.0)).wrap(),
+            );
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(
                         idle,
@@ -4136,9 +4250,12 @@ impl App {
         let lang = self.lang;
         let mut changed = false;
         egui::ScrollArea::vertical().show(ui, |ui| {
+            // Pin the content to the window width: the groups below size
+            // themselves from it, so nothing can extend past the edge.
+            ui.set_max_width(ui.available_width());
             ui.group(|ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
+                ui.set_width((ui.available_width() - 12.0).max(120.0));
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(t(lang, "SetLanguage")).strong().color(C_TEXT));
                     let old = self.lang;
                     egui::ComboBox::from_id_salt("lang_combo")
@@ -4156,9 +4273,11 @@ impl App {
                 });
                 ui.add_space(4.0);
                 ui.label(RichText::new(t(lang, "SetOutput")).strong().color(C_TEXT));
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let r = ui.add(
-                        egui::TextEdit::singleline(&mut self.out_dir).desired_width(460.0),
+                        egui::TextEdit::singleline(&mut self.out_dir).desired_width(
+                            (ui.available_width() - 96.0).clamp(120.0, 460.0),
+                        ),
                     );
                     if r.changed() {
                         changed = true;
@@ -4173,17 +4292,20 @@ impl App {
                         }
                     }
                 });
-                ui.label(
-                    RichText::new(t(lang, "SetOutputHint"))
-                        .color(C_TEXT2)
-                        .size(11.0),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(t(lang, "SetOutputHint"))
+                            .color(C_TEXT2)
+                            .size(11.0),
+                    )
+                    .wrap(),
                 );
             });
             ui.add_space(8.0);
             ui.group(|ui| {
-                ui.set_width(ui.available_width());
+                ui.set_width((ui.available_width() - 12.0).max(120.0));
                 ui.label(RichText::new(t(lang, "SetDefaults")).strong().color(C_TEXT));
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .checkbox(&mut self.carve_free_only, t(lang, "CarveFreeOnly"))
                         .changed()
@@ -4191,10 +4313,13 @@ impl App {
                         changed = true;
                     }
                 });
-                ui.label(
-                    RichText::new(t(lang, "SetCarveFreeHint"))
-                        .color(C_TEXT2)
-                        .size(11.0),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(t(lang, "SetCarveFreeHint"))
+                            .color(C_TEXT2)
+                            .size(11.0),
+                    )
+                    .wrap(),
                 );
                 if ui
                     .checkbox(&mut self.preserve_tree, t(lang, "SetPreserveTree"))
@@ -4205,9 +4330,9 @@ impl App {
             });
             ui.add_space(8.0);
             ui.group(|ui| {
-                ui.set_width(ui.available_width());
+                ui.set_width((ui.available_width() - 12.0).max(120.0));
                 ui.label(RichText::new(t(lang, "SetRecoverPolicy")).strong().color(C_TEXT));
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(t(lang, "SetNameConflict")).color(C_TEXT2));
                     egui::ComboBox::from_id_salt("conflict_combo")
                         .selected_text(t(lang, conflict_key(self.rc_conflict)))
@@ -4236,7 +4361,7 @@ impl App {
                 {
                     changed = true;
                 }
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(t(lang, "SetBadFill")).color(C_TEXT2));
                     if ui.selectable_label(self.rc_bad_fill == 0x00, "00").clicked() {
                         self.rc_bad_fill = 0x00;
@@ -4270,8 +4395,8 @@ impl App {
             });
             ui.add_space(8.0);
             ui.group(|ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
+                ui.set_width((ui.available_width() - 12.0).max(120.0));
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(t(lang, "SetBuiltinTypes")).strong().color(C_TEXT));
                     if ui.small_button(t(lang, "SetTypesEnableAll")).clicked() {
                         self.disabled_types.clear();
@@ -4288,13 +4413,25 @@ impl App {
                     }
                 });
                 let mut types_changed = false;
+                // The number of columns follows the available width, so the
+                // grid never extends past the window in a narrow layout.
+                let avail = ui.available_width();
+                let n_types = carve::BUILTIN_TYPE_IDS.len().max(1);
+                let cols = ((avail / 100.0).floor() as usize).clamp(1, n_types);
+                let cell_w = ((avail - 12.0 * (cols as f32 - 1.0)) / cols as f32).max(40.0);
                 egui::Grid::new("builtin_types_grid")
-                    .num_columns(6)
+                    .num_columns(cols)
                     .spacing([12.0, 4.0])
                     .show(ui, |ui| {
                         for (i, id) in carve::BUILTIN_TYPE_IDS.iter().enumerate() {
                             let mut enabled = !self.disabled_types.contains(*id);
-                            if ui.checkbox(&mut enabled, *id).changed() {
+                            if ui
+                                .add_sized(
+                                    egui::vec2(cell_w, 18.0),
+                                    egui::Checkbox::new(&mut enabled, *id),
+                                )
+                                .changed()
+                            {
                                 if enabled {
                                     self.disabled_types.remove(*id);
                                 } else {
@@ -4302,7 +4439,7 @@ impl App {
                                 }
                                 types_changed = true;
                             }
-                            if (i + 1) % 6 == 0 {
+                            if (i + 1) % cols == 0 {
                                 ui.end_row();
                             }
                         }
@@ -4314,17 +4451,20 @@ impl App {
             });
             ui.add_space(8.0);
             ui.group(|ui| {
-                ui.set_width(ui.available_width());
+                ui.set_width((ui.available_width() - 12.0).max(120.0));
                 ui.label(RichText::new(t(lang, "SetCustomTypes")).strong().color(C_TEXT));
                 let path_txt = filetypes::custom_types_path().to_string_lossy().to_string();
-                ui.label(
-                    RichText::new(tf(
-                        lang,
-                        "SetCustomTypesInfo",
-                        &[Arg::from(self.custom_types_count), Arg::from(path_txt.as_str())],
-                    ))
-                    .color(C_TEXT2)
-                    .size(11.0),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(tf(
+                            lang,
+                            "SetCustomTypesInfo",
+                            &[Arg::from(self.custom_types_count), Arg::from(path_txt.as_str())],
+                        ))
+                        .color(C_TEXT2)
+                        .size(11.0),
+                    )
+                    .wrap(),
                 );
                 if ui.button(t(lang, "SetCustomReload")).clicked() {
                     let (n, errs) = filetypes::load_custom_types();
@@ -4337,8 +4477,8 @@ impl App {
             });
             ui.add_space(8.0);
             ui.group(|ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
+                ui.set_width((ui.available_width() - 12.0).max(120.0));
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(t(lang, "SetAdmin")).strong().color(C_TEXT));
                     let (txt, col) = if self.is_admin {
                         (t(lang, "AdminYes"), C_GREEN)
@@ -4371,7 +4511,7 @@ impl App {
     fn ui_log_area(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang;
         ui.group(|ui| {
-            ui.set_width(ui.available_width());
+            ui.set_width((ui.available_width() - 12.0).max(120.0));
             ui.horizontal(|ui| {
                 ui.label(RichText::new(t(lang, "LogTitle")).strong().color(C_TEXT));
                 if ui.button(t(lang, "LogClear")).clicked() {
