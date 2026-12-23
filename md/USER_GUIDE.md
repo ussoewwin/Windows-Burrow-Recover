@@ -66,8 +66,6 @@ The application uses a custom frameless window styled in Obsidian Charcoal + Eme
 
 **Six-language runtime switching**: Switch between `日本語`, `English`, `简体中文`, `繁體中文`, `Français`, and `Español` in **Settings**. All UI labels, tree items, engine error messages, and logs update immediately, and the choice is saved to `settings.txt`.
 
-<img src="../png/18_ja_ui.png" width="500" alt="Japanese UI" />
-
 All screenshots in this guide were rendered at native 2× resolution (2480 × 1640). List contents show **example data from a demo scan** so that every panel appears in its populated state; on a real volume the same panels are filled with your scan results.
 
 <img src="../png/01_mft.png" width="500" alt="File Recovery tab" />
