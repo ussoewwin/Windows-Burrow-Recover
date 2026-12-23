@@ -201,7 +201,6 @@ Whenever one or more recovered files encounter unreadable chunks, the **Files wi
 Recovers files directly from raw signatures and structure parsers even when filesystem metadata is destroyed.
 
 - **Scan free clusters only ($Bitmap)**: turn off to scan the entire volume (automatic on non-NTFS volumes without `$Bitmap`).
-- **Max size (MB)**: `1`–`8192` MB (default `512`).
 - Click any hit's **Output name** to open it in the Hex Viewer (with image decoding for picture formats).
 
 ##### Built-in Known File Types (24 IDs + Sub-classifications)
@@ -392,7 +391,6 @@ Stored as UTF-8 `key=value` lines in `settings.txt` next to `BurrowRecover.exe`.
 | `OutDir` | `%USERPROFILE%\Downloads\recovered` | Default output folder for recovered files and salvaged fragments |
 | `PreserveTree` | `true` | `true` / `false` — recreate original folder tree below `OutDir` |
 | `CarveFreeOnly` | `true` | `true` / `false` — restrict carving & salvage to free clusters |
-| `CarveMaxMB` | `512` | `1`–`8192` — maximum carved object size (MB) |
 | `SalvageNeedle` | *(empty)* | Last fragment salvage keyword |
 | `SalvagePasses` | `3` | `1`–`20` — number of salvage passes |
 | `SalvageBeforeKB` | `512` | `0`–`65536` — bytes before hit (KB) |
@@ -419,12 +417,12 @@ All CLI modes require administrator elevation.
 | --- | --- | --- |
 | `--probe` | `<volume> [out-file]` | Full scan (metadata + whole volume) plus recovery of the largest deleted file with survival report. |
 | `--full-scan` | `<volume> [out-file]` | Full scan only; flushes progress every 30 s and outputs record, entry, and raw-hit statistics. |
-| `--deep-sample` | `<volume> <MiB> [out-file] [max-MiB]` | Benchmarks the whole-volume pass on the first `<MiB>` megabytes and estimates full-volume duration. |
+| `--deep-sample` | `<volume> <MiB> [out-file]` | Benchmarks the whole-volume pass on the first `<MiB>` megabytes and estimates full-volume duration. |
 | `--io-sample` | `<volume> <MiB> [out-file]` | Benchmarks raw sequential read throughput (GB/s). |
 
 ```bat
 BurrowRecover.exe --io-sample D: 512 io_result.txt
-BurrowRecover.exe --deep-sample D: 512 deep_result.txt 512
+BurrowRecover.exe --deep-sample D: 512 deep_result.txt
 BurrowRecover.exe --full-scan D: scan_log.txt
 BurrowRecover.exe --probe D: probe_log.txt
 ```

@@ -211,7 +211,6 @@ pub struct App {
     carving: bool,
     carve_cancel: Arc<AtomicBool>,
     carve_free_only: bool,
-    carve_max_mb: u64,
     carve_hits: Vec<CarveHit>,
     carve_checked: Vec<bool>,
     carve_scanned: u64,
@@ -607,10 +606,6 @@ impl App {
             .get("CarveFreeOnly")
             .map(|s| !s.eq_ignore_ascii_case("false"))
             .unwrap_or(true);
-        let carve_max_mb = cfg
-            .get("CarveMaxMB")
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(512);
         let salvage_needle = cfg.get("SalvageNeedle").cloned().unwrap_or_default();
         let salvage_passes = cfg
             .get("SalvagePasses")
@@ -710,7 +705,6 @@ impl App {
             carving: false,
             carve_cancel: Arc::new(AtomicBool::new(false)),
             carve_free_only,
-            carve_max_mb,
             carve_hits: Vec::new(),
             carve_checked: Vec::new(),
             carve_scanned: 0,
@@ -789,7 +783,6 @@ impl App {
             format!("OutDir={}", self.out_dir),
             format!("PreserveTree={}", self.preserve_tree),
             format!("CarveFreeOnly={}", self.carve_free_only),
-            format!("CarveMaxMB={}", self.carve_max_mb),
             format!("SalvageNeedle={}", self.salvage_needle),
             format!("SalvagePasses={}", self.salvage_passes),
             format!("SalvageBeforeKB={}", self.salvage_before_kb),
@@ -1130,7 +1123,6 @@ impl App {
         self.status_text = self.prog_text.clone();
         let path = self.volume_path.clone();
         let free_only = self.carve_free_only;
-        let max_size = self.carve_max_mb.saturating_mul(1024 * 1024);
         let cancel = self.carve_cancel.clone();
         let tx = self.tx.clone();
         let msg = tf(
@@ -1139,7 +1131,6 @@ impl App {
             &[
                 Arg::from(path.as_str()),
                 Arg::from(if free_only { "true" } else { "false" }),
-                Arg::from(self.carve_max_mb),
             ],
         );
         self.log(msg);
@@ -1148,7 +1139,7 @@ impl App {
             let progress = move |p: carve::CarveProgress| {
                 let _ = tx2.send(Msg::CarveProg(p));
             };
-            let res = carve::carve_volume(&path, free_only, max_size, &cancel, &progress);
+            let res = carve::carve_volume(&path, free_only, &cancel, &progress);
             let _ = tx.send(Msg::CarveDone(path, res));
         });
     }
@@ -2062,16 +2053,6 @@ impl App {
                             "LogSalvageDone",
                             &[Arg::from(sr.saved.len()), Arg::from(total)],
                         ));
-                        if sr.skipped > 0 {
-                            self.log(tf(
-                                lang,
-                                "LogSalvageSkipped",
-                                &[
-                                    Arg::from(sr.skipped),
-                                    Arg::from(crate::salvage::MAX_SALVAGE_SAVED),
-                                ],
-                            ));
-                        }
                     }
                     Err(e) => {
                         if e == scan::CANCELLED {
@@ -3247,8 +3228,6 @@ impl App {
                 self.carve_cancel.store(true, Ordering::Relaxed);
             }
             ui.checkbox(&mut self.carve_free_only, t(lang, "CarveFreeOnly"));
-            ui.label(RichText::new(t(lang, "CarveMaxSize")).color(C_TEXT2));
-            ui.add(egui::DragValue::new(&mut self.carve_max_mb).range(1..=8192));
             ui.label(RichText::new(t(lang, "CarveTargets")).color(C_TEXT2));
         });
         ui.horizontal_wrapped(|ui| {

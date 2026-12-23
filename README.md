@@ -80,7 +80,6 @@ Quick start:
 Language=Japanese          # Japanese / English / ChineseSimp / ChineseTrad / French / Spanish
 OutDir=D:\recovered        # output folder for recovered files and fragments
 CarveFreeOnly=true         # restrict carving and salvage to free clusters
-CarveMaxMB=512             # maximum carved object size
 SalvageNeedle=flash_attn   # last salvage keyword
 SalvagePasses=3            # number of salvage passes
 PreserveTree=true          # recreate the original folder tree below OutDir
@@ -123,7 +122,7 @@ Verification modes (all require elevation):
 | --- | --- | --- |
 | `--probe` | `<volume> [out-file]` | Full scan (metadata + whole volume) plus recovery of the largest deleted file with its survival report |
 | `--full-scan` | `<volume> [out-file]` | Full scan only; prints records, entries, raw hits (found / listed / in-use / truncated) and a progress line every 30 s |
-| `--deep-sample` | `<volume> <MiB> [out-file] [max-MiB]` | Benchmarks the whole-volume pass on the first `<MiB>` megabytes |
+| `--deep-sample` | `<volume> <MiB> [out-file]` | Benchmarks the whole-volume pass on the first `<MiB>` megabytes |
 | `--io-sample` | `<volume> <MiB> [out-file]` | Benchmarks raw sequential read throughput |
 
 Because the full-volume pass is mandatory, `--probe` on a 2 TB volume takes as long as a GUI scan.

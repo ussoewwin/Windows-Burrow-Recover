@@ -1542,13 +1542,16 @@ fn validate<'a>(
     vol: &Volume,
     kind: Kind,
     abs: u64,
-    max_size: u64,
     cancel: &AtomicBool,
     chunk: &[u8],
     chunk_abs: u64,
     terms: &mut TermCache,
     custom: &'a [CustomType],
 ) -> Option<(&'a str, &'a str, u64, u64)> {
+    // No size limit of our own: a carved object may occupy everything up to
+    // the end of the volume.
+    let volume_end = if vol.size > 0 { vol.size } else { u64::MAX };
+    let max_size = volume_end.saturating_sub(abs).max(1);
     match kind {
         Kind::Zip => zip_info(vol, abs, max_size, cancel, chunk, chunk_abs, terms)
             .map(|(ext, s)| ("zip", ext, abs, s)),
@@ -1793,14 +1796,14 @@ enum Inline {
 
 /// Size validation entirely from bytes already present in the chunk (no disk
 /// reads) for formats whose header carries their total size.
-fn validate_inline(kind: Kind, s: &[u8], abs: u64, max_size: u64, vol_size: u64) -> Inline {
+fn validate_inline(kind: Kind, s: &[u8], abs: u64, vol_size: u64) -> Inline {
     match kind {
         Kind::Bmp => {
             if s.len() < 18 {
                 return Inline::Fallback;
             }
             let file_size = u32::from_le_bytes([s[2], s[3], s[4], s[5]]) as u64;
-            if file_size < 26 || file_size > max_size {
+            if file_size < 26 {
                 return Inline::Invalid;
             }
             if vol_size > 0 && abs.saturating_add(file_size) > vol_size {
@@ -1814,7 +1817,7 @@ fn validate_inline(kind: Kind, s: &[u8], abs: u64, max_size: u64, vol_size: u64)
             }
             let size = u32::from_le_bytes([s[4], s[5], s[6], s[7]]) as u64;
             let total = size + 8;
-            if size < 4 || total > max_size {
+            if size < 4 {
                 return Inline::Invalid;
             }
             if vol_size > 0 && abs.saturating_add(total) > vol_size {
@@ -1847,7 +1850,7 @@ fn validate_inline(kind: Kind, s: &[u8], abs: u64, max_size: u64, vol_size: u64)
             let Some(size) = pages.checked_mul(page_size) else {
                 return Inline::Invalid;
             };
-            if size > max_size || (vol_size > 0 && abs.saturating_add(size) > vol_size) {
+            if vol_size > 0 && abs.saturating_add(size) > vol_size {
                 return Inline::Invalid;
             }
             Inline::Hit("sqlite", "sqlite", abs, size)
@@ -1867,7 +1870,7 @@ fn validate_inline(kind: Kind, s: &[u8], abs: u64, max_size: u64, vol_size: u64)
             else {
                 return Inline::Invalid;
             };
-            if total < 32 || total > max_size {
+            if total < 32 {
                 return Inline::Invalid;
             }
             if vol_size > 0 && abs.saturating_add(total) > vol_size {
@@ -1909,7 +1912,6 @@ pub fn carve_runs(
     vol: &Volume,
     unit: u64,
     runs: &[(u64, u64)],
-    max_size: u64,
     bitmap: Option<&[u8]>,
     cancel: &AtomicBool,
     progress: &dyn Fn(CarveProgress),
@@ -2141,7 +2143,6 @@ pub fn carve_runs(
                                         kind,
                                         &buf[p..],
                                         abs,
-                                        max_size,
                                         vol_size,
                                     ) {
                                         Inline::Hit(kid, ext, start, size) => {
@@ -2152,7 +2153,6 @@ pub fn carve_runs(
                                             vol,
                                             kind,
                                             abs,
-                                            max_size,
                                             cancel,
                                             buf,
                                             abs_start,
@@ -2242,7 +2242,6 @@ pub fn carve_runs(
 pub fn carve_volume(
     volume_path: &str,
     free_only: bool,
-    max_size: u64,
     cancel: &AtomicBool,
     progress: &dyn Fn(CarveProgress),
 ) -> Result<CarveResult, String> {
@@ -2259,7 +2258,7 @@ pub fn carve_volume(
     } else {
         vec![(0, (fs.volume_size / unit).max(1))]
     };
-    carve_runs(&vol, unit, &runs, max_size, None, cancel, progress)
+    carve_runs(&vol, unit, &runs, None, cancel, progress)
 }
 
 pub fn recover_hits(

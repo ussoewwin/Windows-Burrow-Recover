@@ -13,7 +13,6 @@ use crate::carve::free_cluster_runs;
 use crate::recover::unique_path;
 use crate::scan::{read_bitmap, read_mft_runlist, CANCELLED};
 
-pub const MAX_SALVAGE_SAVED: usize = 256;
 
 #[derive(Clone, Debug)]
 pub struct SalvageOptions {
@@ -48,8 +47,6 @@ pub struct SalvageResult {
     pub saved: Vec<SalvageSaved>,
     pub hits: usize,
     pub scanned_bytes: u64,
-    /// Hits that were not saved because `MAX_SALVAGE_SAVED` was reached.
-    pub skipped: usize,
 }
 
 fn build_needles(opts: &SalvageOptions) -> Vec<Vec<u8>> {
@@ -119,7 +116,6 @@ pub fn salvage_volume(
     let mut saved: Vec<SalvageSaved> = Vec::new();
     let mut saved_intervals: Vec<(u64, u64)> = Vec::new();
     let mut total_hits = 0usize;
-    let mut skipped = 0usize;
     let mut scanned_total = 0u64;
     let vol_size = vol.size;
 
@@ -190,10 +186,6 @@ pub fn salvage_volume(
                         }
                         pass_hits += 1;
                         if saved_intervals.iter().any(|&(s, e)| abs >= s && abs < e) {
-                            continue;
-                        }
-                        if saved.len() >= MAX_SALVAGE_SAVED {
-                            skipped += 1;
                             continue;
                         }
                         let win_start = abs.saturating_sub(opts.back_bytes);
@@ -288,6 +280,5 @@ pub fn salvage_volume(
         saved,
         hits: total_hits,
         scanned_bytes: scanned_total,
-        skipped,
     })
 }

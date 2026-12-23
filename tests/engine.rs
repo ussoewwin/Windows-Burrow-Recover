@@ -731,7 +731,7 @@ fn synthetic_ntfs_scan_recover_carve() {
 
     // -------------------------------------------------------------- carve
     let cres =
-        carve::carve_volume(img, true, 16 * 1024 * 1024, &cancel, &|_| {}).expect("carve ok");
+        carve::carve_volume(img, true, &cancel, &|_| {}).expect("carve ok");
     let png = cres
         .hits
         .iter()
@@ -1007,8 +1007,7 @@ fn parallel_carve_across_chunk_boundaries() {
         &vol,
         4096,
         &[(0u64, (total / 4096) as u64)],
-        512 * 1024 * 1024,
-        None,
+                None,
         &cancel,
         &|_| {},
     )
@@ -1099,8 +1098,7 @@ fn terminator_cache_reads_forward_region_once() {
         &vol,
         4096,
         &[(0u64, (total / 4096) as u64)],
-        512 * 1024 * 1024,
-        None,
+                None,
         &cancel,
         &|_| {},
     )
@@ -1157,8 +1155,7 @@ fn custom_filetype_carving() {
         &vol,
         4096,
         &[(0u64, (total / 4096) as u64)],
-        512 * 1024 * 1024,
-        None,
+                None,
         &cancel,
         &|_| {},
     )
@@ -1178,8 +1175,7 @@ fn custom_filetype_carving() {
         &vol,
         4096,
         &[(0u64, (total / 4096) as u64)],
-        512 * 1024 * 1024,
-        None,
+                None,
         &cancel,
         &|_| {},
     )
@@ -1519,8 +1515,7 @@ fn carve_real_multifile_zip_and_exif_jpeg() {
         &vol,
         4096,
         &[(0, (img.len() / 4096) as u64)],
-        16 * 1024 * 1024,
-        None,
+                None,
         &cancel,
         &|_| {},
     )

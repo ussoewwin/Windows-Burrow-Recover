@@ -1576,8 +1576,7 @@ fn scan_raw(
     let total_units = (fs.volume_size / unit).max(1);
     let runs = vec![(0u64, total_units)];
     let prefix = drive_prefix(&vol.path);
-    let max_size = 512u64 * 1024 * 1024;
-    let hits = carve::carve_runs(vol, unit, &runs, max_size, None, cancel, &|cp| {
+    let hits = carve::carve_runs(vol, unit, &runs, None, cancel, &|cp| {
         progress(ScanProgress {
             stage: "StageFsWalk",
             done: cp.done,

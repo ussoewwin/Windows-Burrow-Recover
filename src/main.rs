@@ -193,7 +193,6 @@ fn run_deep_sample(args: &[String]) -> i32 {
     let vol_path = args.get(2).cloned().unwrap_or_else(|| "D:".to_string());
     let mb: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(512);
     let out_file = args.get(4).cloned();
-    let max_mb: u64 = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(512);
     let line;
     match fsdetect::open_any(&vol_path) {
         Ok((vol, fs)) => {
@@ -203,15 +202,7 @@ fn run_deep_sample(args: &[String]) -> i32 {
             let runs = vec![(0u64, clusters)];
             let cancel = AtomicBool::new(false);
             let t0 = Instant::now();
-            let res = carve::carve_runs(
-                &vol,
-                unit,
-                &runs,
-                max_mb.saturating_mul(1024 * 1024),
-                None,
-                &cancel,
-                &|_| {},
-            );
+            let res = carve::carve_runs(&vol, unit, &runs, None, &cancel, &|_| {});
             let el = t0.elapsed().as_secs_f64();
             match res {
                 Ok(r) => {

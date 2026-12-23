@@ -935,13 +935,11 @@ pub fn append_full_volume_raw(
         found: entries.len(),
     });
     let runs = vec![(0u64, total_units)];
-    let max_size = 512u64 * 1024 * 1024;
     let base_found = entries.len();
     let carve_res = crate::carve::carve_runs(
         vol,
         unit,
         &runs,
-        max_size,
         bitmap,
         cancel,
         &|cp| {
