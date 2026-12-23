@@ -2,6 +2,8 @@
 
 **BurrowRecover** is a single-executable Windows data recovery utility written in Rust (`eframe` / `egui` + OpenGL glow). It combines NTFS `$MFT` recovery, TRIM-aware raw reads, live fragment salvage, Known File Types carving, virtual disk / software RAID / BitLocker decryption backends, a paged Hex Viewer with templates and search, scan persistence (`.scn`), and resumable multi-pass imaging (`.smap`).
 
+This guide is written so that every procedure can be reproduced step by step: each section names the exact control to click, what appears, what is written to disk, and how to confirm the result in the log.
+
 ---
 
 ## Table of Contents
@@ -33,15 +35,16 @@
 - **OS**: Windows 10 / 11 (x64)
 - **Privileges**: Administrator rights (required for raw volume `\\.\D:`, physical disk `\\.\PhysicalDriveN`, and VSS snapshot access)
 - **Runtime**: None (standalone native `BurrowRecover.exe`; no .NET, Python, or external DLLs)
+- **Free space**: recovered files are written in full, so the output volume needs at least the total size of everything you recover
 
 ### Administrator Elevation
 
-`BurrowRecover.exe` embeds a `requireAdministrator` manifest so Windows prompts for elevation on launch. If started without elevation, an amber warning banner and a **Restart as administrator** button appear at the top (also available in **Settings** and reflected in the footer).
+`BurrowRecover.exe` embeds a `requireAdministrator` manifest so Windows prompts for elevation on launch. If started without elevation, an amber warning banner and a **Restart as administrator** button appear at the top (also available in **Settings** and reflected in the footer). Raw volume reads fail without it.
 
 ### Golden Rules of Data Recovery
 
 1. **Never recover or write images onto the same volume you are scanning.**
-   Writing recovered files back to the source volume (for example scanning `D:` and saving to `D:\recovered`) can overwrite unrecovered deleted clusters. BurrowRecover warns when the source and output drive letters match — always choose a **different physical disk or external drive**.
+   Writing recovered files back to the source volume (for example scanning `D:` and saving to `D:\recovered`) can overwrite unrecovered deleted clusters. BurrowRecover shows an amber warning when the source and output drive letters match — always choose a **different physical disk or external drive**.
 2. **Stop writing to the affected drive immediately.**
    Avoid downloads, installs, or temp-file creation. For SSDs facing TRIM, use **Fragment salvage** or create an image right away.
 3. **Image unstable or failing drives first.**
@@ -55,13 +58,13 @@ The application uses a custom frameless window styled in Obsidian Charcoal + Eme
 
 | Region | Description |
 | --- | --- |
-| **Custom title bar** | Mascot icon, app title, version, drag-to-move, minimize, maximize, close (auto-saves `settings.txt` on close). |
+| **Custom title bar** | Mascot icon, app title, version, drag-to-move, double-click to maximize, minimize, maximize, close (auto-saves `settings.txt` on close). |
 | **Navigation bar (4 tabs)** | **File Recovery** / **Carving / Fragment Salvage** / **Disk Tools** / **Settings**. |
 | **Main workspace** | Tab controls and virtualized high-capacity result tables. |
-| **Log panel** | Timestamped live log (up to 500 lines: startup, scan stats, alternate raw reads, data survival ratios, errors) with **Clear** button. |
+| **Log panel** | Timestamped live log (keeps the latest 500 lines: startup, scan stats, alternate raw reads, data survival ratios, errors) with **Clear** button. |
 | **Footer status bar** | Current operation status on the left; administrator state (`yes` / `no`) on the right. |
 
-**Six-language runtime switching**: Switch between `日本語`, `English`, `简体中文`, `繁體中文`, `Français`, and `Español` in **Settings**. All UI labels, tree items, engine error messages, and logs update immediately.
+**Six-language runtime switching**: Switch between `日本語`, `English`, `简体中文`, `繁體中文`, `Français`, and `Español` in **Settings**. All UI labels, tree items, engine error messages, and logs update immediately, and the choice is saved to `settings.txt`.
 
 ![File Recovery tab](png/01_mft.png)
 
@@ -69,7 +72,7 @@ The application uses a custom frameless window styled in Obsidian Charcoal + Eme
 
 ## 3. Supported Target Sources & Path / URI Syntax
 
-Select a source from the **Target** dropdown on the **File Recovery** tab or type directly into the **Path** box. Click **Refresh** to re-enumerate drives, physical disks, and shadow copies.
+Select a source from the **Target** dropdown on the **File Recovery** tab or type directly into the **Path** box. Click **Refresh** to re-enumerate drives, physical disks, and shadow copies (the log then shows how many drives and shadow copies were found).
 
 | Source Type | Syntax / Example | Description |
 | --- | --- | --- |
@@ -110,14 +113,20 @@ Select a source from the **Target** dropdown on the **File Recovery** tab or typ
 
 #### 1. Running a Scan (Mandatory Two-Pass Design)
 
-Click **Start scan**. Every scan always executes two passes:
+1. Pick the source in **Target** (or type it in **Path**).
+2. Optionally tick **Include existing files (for VSS / damaged FS)** and/or **Include ADS (NTFS)**.
+3. Click **Start scan**. The button is disabled while a scan runs; **Stop** stays enabled.
+
+Every scan always executes two passes:
 
 1. **Filesystem metadata pass**: parses NTFS `$MFT`, FAT/exFAT directories, Ext inodes, XFS/HFS+/UFS metadata, etc.
 2. **Full-volume parallel Known File Types pass**: scans the entire volume in 8 MiB chunks across up to 24 worker threads.
    - Validated hits in **free clusters** (deleted candidates) are listed and recoverable.
    - Signature matches in **used clusters** (existing files) are counted and logged only (not validated or listed).
    - Terminator searches (ZIP EOCD, PNG IEND, JPEG EOI, PDF `%%EOF`) are indexed once per chunk and cached per worker thread.
-   - Maximum stored hits: **2,000,000**. Exceeding the cap truncates listing while reporting both total found and listed counts.
+   - Maximum stored hits: **2,000,000**. Exceeding the cap truncates listing while the log reports both total found and listed counts.
+
+When the scan finishes the log shows the scan summary (records scanned, deleted entries found, resident count), the whole-volume pass statistics, and the number of listed entries. Results appear in the table and the tree pane appears on the left.
 
 **Scan checkboxes**:
 - **Include existing files (for VSS / damaged FS)**: also lists non-deleted live files. Enable for VSS snapshots or partially corrupted directory trees.
@@ -125,7 +134,7 @@ Click **Start scan**. Every scan always executes two passes:
 
 #### 2. Filtering & Wildcard Masks
 
-The **Filter** box matches both file name and full path (case-insensitive):
+The **Filter** box matches both file name and full path (case-insensitive); the entry count (`Showing N / M`) updates as you type:
 
 - **Substring**: e.g. `invoice`, `2026`
 - **Wildcard masks**: `*` (zero or more chars), `?` (single char), separated by semicolons `;`:
@@ -163,7 +172,7 @@ Click any header to toggle ascending/descending sort (Name, Path, Size, Modified
 
 Click a row's **Name** to inspect it on the right:
 
-- **Select for recovery** checkbox & **Preview / Hex** button.
+- **Select for recovery** checkbox & **Preview / Hex** button (file entries only).
 - Name, full path, **Alternate stream** (if ADS), **Link target** (if symlink/junction), type, size, allocated size, record # / sequence, parent record, namespace, created/modified/accessed timestamps.
 - Data summary (resident bytes, raw range, or run count), cluster state, flags (Compressed / Encrypted), and the first 12 data runs (LCN + cluster count, or `sparse`).
 
@@ -174,9 +183,13 @@ Click a row's **Name** to inspect it on the right:
 | **Save list** / **Load list** | UTF-8 text (`record_no<TAB>size<TAB>path`) | Exports/re-applies checkmarks (saves checked rows, or all visible rows when none are checked). Matches by record #, then full path, then file name. |
 | **Save scan (.scn)** / **Load scan (.scn)** | Binary (`BRSCN001`) | Persists the **complete `ScanResult`**: volume path, `BootInfo`, scan statistics, and every `MftEntry` (runs, resident bytes, ADS, symlink targets). Reload multi-hour scans instantly after restart. |
 
+Both use a standard Windows file dialog (`scan.scn` / `recovery_list.txt` are the suggested names); cancelling the dialog does nothing.
+
 #### 7. Recovery Execution & Log Interpretation
 
-Pick an output folder on a **different volume** and click **Recover selected (N)**. A progress bar and **Stop recovery** button remain visible throughout recovery.
+1. Tick entries in the table (or in the tree) and set **Output folder** (the folder is created automatically if it does not exist).
+2. Click **Recover selected (N)**. The button is enabled only when N > 0 and no other job is running.
+3. A progress bar and **Stop recovery** button remain visible throughout recovery; **Stop** cancels the remaining files.
 
 > Recovery and preview always read from the **volume path recorded at scan (or `.scn` load) time**, never a subsequently edited text box.
 
@@ -185,13 +198,14 @@ Pick an output folder on a **different volume** and click **Recover selected (N)
 - `Recovered: <path> (<size> B) data survival XX.X% [data A / 0xFF B / 0x00 C clusters]` — shows how many clusters contain real data vs. erased `0xFF` / `0x00` (all-erased files trigger a TRIM warning note).
 - `Alternate read path recovered data: <path> [<alt>] (N chunks improved)` — an alternate handle (`FILE_FLAG_NO_BUFFERING` or `\\.\PhysicalDriveN`) retrieved data where the buffered handle returned erased blocks.
 - `Unreadable chunks N (filled with 0x00): <path>` — chunks that remained unreadable after retries and alternate paths and were filled with the configured fill byte.
+- `Recovery finished: success N (<bytes> B) / failed M` — final summary. Per-file lines are written for the first 40 files; the rest are summarized as omitted.
 
 #### 8. Post-Recovery Bad-Sector Files Dialog
 
 Whenever one or more recovered files encounter unreadable chunks, the **Files with bad sectors** dialog opens automatically:
 
 - Lists `[bad_chunks] name`
-- **Mark in table**: checks all matching entries in the main table (useful for re-attempting with higher retry count)
+- **Mark in table**: checks all matching entries in the main table (useful for re-attempting with a higher retry count)
 - **Save list**: writes `bad_sector_files.txt` (`bad_chunks<TAB>name`)
 
 ---
@@ -204,8 +218,11 @@ Whenever one or more recovered files encounter unreadable chunks, the **Files wi
 
 Recovers files directly from raw signatures and structure parsers even when filesystem metadata is destroyed.
 
-- **Scan free clusters only ($Bitmap)**: turn off to scan the entire volume (automatic on non-NTFS volumes without `$Bitmap`).
-- Click any hit's **Output name** to open it in the Hex Viewer (with image decoding for picture formats).
+1. Select the source in **Target** (the same selector as the File Recovery tab).
+2. Optionally tick **Scan free clusters only ($Bitmap)** (on by default; turn it off to scan the entire volume; non-NTFS volumes without `$Bitmap` always scan the whole volume).
+3. Click **Start carving**; **Stop** cancels it.
+
+Hits are listed with type, offset, size and output name. Click any hit's **Output name** to open it in the Hex Viewer (with image decoding for picture formats), tick the hits you want and click **Recover selected (N)** to write them to the **Output folder**.
 
 ##### Built-in Known File Types (24 IDs + Sub-classifications)
 
@@ -238,19 +255,18 @@ Toggle any ID individually in **Settings → Built-in Known File Types (ON / OFF
 | `elf` | `elf` | Linux ELF (`\x7FELF`). |
 | `pst` | `pst` | Outlook PST (`!BDN`). |
 
-Custom types from `filetypes.txt` / `filetypes.xml` are scanned in the same pass.
+Custom types from `filetypes.txt` / `filetypes.xml` are scanned in the same pass. There is no carved-object size limit: a carved object may extend to the end of the volume.
 
 #### Fragment Salvage (Racing TRIM Erasure)
 
 Searches for a keyword and immediately flushes the surrounding byte window to disk as soon as a match is found:
 
-- **Keyword**: partial filename, text snippet, ZIP member name, etc.
-- **Passes**: `1`–`20` repeated passes (captures surviving fragments while TRIM progresses).
-- **Window before (KB)**: `0`–`65536` (default `512`).
-- **Window after (KB)**: `0`–`131072` (default `4096`).
-- **Also search UTF-16LE**: searches both UTF-8 and UTF-16LE encodings.
+1. Type a **keyword** (partial filename, text snippet, ZIP member name, etc.).
+2. Set **Passes** (`1`–`20`), **Window before (KB)** (`0`–`65536`, default `512`) and **Window after (KB)** (`0`–`131072`, default `4096`).
+3. Optionally tick **Also search UTF-16LE** (searches both UTF-8 and UTF-16LE encodings).
+4. Click **Fragment salvage start**; **Stop** cancels it.
 
-Saved files are named `salvage_p<pass>_<offset>.bin`.
+Saved files are written to the **Output folder** as `salvage_p<pass>_<offset>.bin`, one file per hit window, with no save cap. The log reports each pass (`Pass N/M done: hits X / saved Y`).
 
 ---
 
@@ -261,6 +277,10 @@ Saved files are named `salvage_p<pass>_<offset>.bin`.
 #### Image Creation (Resumable Multi-Pass & Sector Map)
 
 Creates a byte-for-byte image (`.img` / `.dd` / `.bin`) of the active target.
+
+1. Type or **Browse...** to an **Image file** path on a healthy drive.
+2. Optionally tick **Resume from sector map (.smap)** and/or **Multi-pass sub-block retry (64 KiB)**.
+3. Click **Create image**; **Stop** cancels it.
 
 - **Resume from sector map (.smap)**: stores chunk status (`0` pending / `1` ok / `2` bad) in `<image>.smap` (`BRSMAP01`), skipping already-succeeded chunks on resume.
 - **Multi-pass sub-block retry (64 KiB)**: re-reads any failed 4 MiB chunks from Pass 1 in 64 KiB sub-blocks during Pass 2 (combined with configured retries and alternate raw paths).
@@ -275,7 +295,7 @@ Creates a byte-for-byte image (`.img` / `.dd` / `.bin`) of the active target.
 
 - **Level**: `JBOD`, `RAID 0`, `RAID 1`, `RAID 5 (Left-Sym)`, `RAID 5 (Left-Async)`, `RAID 5 (Right-Sym)`, `RAID 5 (Right-Async)`, `RAID 10`.
 - **Stripe (KB)**: `4`–`4096` (default `64`).
-- **Add disk** / **Add missing** (`MISSING`) / **Clear**.
+- **Add disk** / **Add missing** (`MISSING`) / **Clear**. Members are listed in order (`Member #0: ...`).
   - RAID 1 / 10 automatically fail over to healthy mirror members.
   - RAID 5 reconstructs a single `MISSING` member via **XOR parity rebuild**.
 - **Use RAID as target**: sets the generated `raid://...` URI as the active target.
@@ -288,7 +308,9 @@ Creates a byte-for-byte image (`.img` / `.dd` / `.bin`) of the active target.
 
 #### Lost-Partition Scan
 
-Scans any disk, volume, or image for MBR, EBR (logical partitions), GPT, and boot/superblock signatures (**NTFS, FAT, exFAT, ReFS, Ext, XFS, HFS/HFS+, APFS, ISO9660, BitLocker `-FVE-FS-`**). Select a candidate and click **Use selected partition as target** to apply `path@0xOFFSET+0xSIZE`.
+1. Select the disk, volume, or image in **Target** and click **Scan partitions** (**Stop** cancels).
+2. The list shows candidates found by MBR, EBR (logical partitions), GPT, and boot/superblock signatures (**NTFS, FAT, exFAT, ReFS, Ext, XFS, HFS/HFS+, APFS, ISO9660, BitLocker `-FVE-FS-`**) with `#`, offset, size, kind, source and note.
+3. Click a candidate row and then **Use selected partition as target** to apply `path@0xOFFSET+0xSIZE` (the resulting target is shown above the list).
 
 ---
 
@@ -309,6 +331,8 @@ Scans any disk, volume, or image for MBR, EBR (logical partitions), GPT, and boo
 - **Built-in Known File Types (ON / OFF)**: 24-format checkbox grid with **Enable all** / **Disable all**.
 - **Custom file types (`filetypes.txt`)**: displays loaded count and path, plus **Reload filetypes.txt** (also loads `filetypes.xml` if present alongside the exe).
 - **System info**: elevation status (with elevate button if not admin), version, license.
+
+Every change on this tab is written to `settings.txt` immediately.
 
 ---
 
@@ -391,7 +415,7 @@ tlv|54 4C 56 31|00 00 00 00|TLV stream
 
 ## 8. `settings.txt` Full Reference
 
-Stored as UTF-8 `key=value` lines in `settings.txt` next to `BurrowRecover.exe`. Values containing `=` (folder names, salvage keywords) are preserved verbatim.
+Stored as UTF-8 `key=value` lines in `settings.txt` next to `BurrowRecover.exe`. Values containing `=` (folder names, salvage keywords) are preserved verbatim. The file is rewritten whenever a setting changes and on exit; unknown keys are ignored and missing keys use the defaults below.
 
 | Key | Default | Values / Description |
 | --- | --- | --- |
