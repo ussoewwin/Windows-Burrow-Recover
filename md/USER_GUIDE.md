@@ -66,11 +66,11 @@ The application uses a custom frameless window styled in Obsidian Charcoal + Eme
 
 **Six-language runtime switching**: Switch between `日本語`, `English`, `简体中文`, `繁體中文`, `Français`, and `Español` in **Settings**. All UI labels, tree items, engine error messages, and logs update immediately, and the choice is saved to `settings.txt`.
 
-![Japanese UI](../png/18_ja_ui.png)
+<img src="../png/18_ja_ui.png" width="500" alt="Japanese UI" />
 
 All screenshots in this guide were rendered at native 2× resolution (2480 × 1640). List contents show **example data from a demo scan** so that every panel appears in its populated state; on a real volume the same panels are filled with your scan results.
 
-![File Recovery tab](../png/01_mft.png)
+<img src="../png/01_mft.png" width="500" alt="File Recovery tab" />
 
 ---
 
@@ -148,9 +148,9 @@ The **Filter** box matches both file name and full path (case-insensitive); the 
 
 The category pills in the tree pane (**All** / **Deleted** / **Existing**) narrow the list to that class; the counter in the toolbar (`Showing N / M`) always reflects the combined result.
 
-![Deleted filter active](../png/06_filter_deleted.png)
+<img src="../png/06_filter_deleted.png" width="500" alt="Deleted filter active" />
 
-![Existing filter with no matches](../png/07_filter_existing.png)
+<img src="../png/07_filter_existing.png" width="500" alt="Existing filter with no matches" />
 
 #### 3. Hierarchy Tree Pane & Bulk Check/Uncheck
 
@@ -162,15 +162,15 @@ Displayed to the left of the table after a scan:
 
 Tree filtering and the top text filter combine with logical AND.
 
-![Extra Found Files expanded](../png/13_tree_extra.png)
+<img src="../png/13_tree_extra.png" width="500" alt="Extra Found Files expanded" />
 
-![Folder filter active](../png/14_folder_filter.png)
+<img src="../png/14_folder_filter.png" width="500" alt="Folder filter active" />
 
 #### 4. Table Columns & Cluster States
 
 Click any header to toggle ascending/descending sort (Name, Path, Size, Modified, Record #).
 
-![Sorted by name ascending](../png/08_sort_name.png)
+<img src="../png/08_sort_name.png" width="500" alt="Sorted by name ascending" />
 
 | Cluster State | Meaning |
 | --- | --- |
@@ -192,9 +192,9 @@ Click a row's **Name** to inspect it on the right:
 - Name, full path, **Alternate stream** (if ADS), **Link target** (if symlink/junction), type, size, allocated size, record # / sequence, parent record, namespace, created/modified/accessed timestamps.
 - Data summary (resident bytes, raw range, or run count), cluster state, flags (Compressed / Encrypted), and the first 12 data runs (LCN + cluster count, or `sparse`).
 
-![Details of a deleted file](../png/09_detail_deleted.png)
+<img src="../png/09_detail_deleted.png" width="500" alt="Details of a deleted file" />
 
-![Details of a resident file](../png/10_detail_resident.png)
+<img src="../png/10_detail_resident.png" width="500" alt="Details of a resident file" />
 
 #### 6. Recovery Lists (`.txt`) & Scan Persistence (`.scn`)
 
@@ -213,13 +213,13 @@ Both use a standard Windows file dialog (`scan.scn` / `recovery_list.txt` are th
 
 **Select all shown** checks every row that passes the current filters; individual checkboxes in the first column add or remove single entries, and **Clear selection** unchecks everything.
 
-![Select all shown](../png/05_select_all.png)
+<img src="../png/05_select_all.png" width="500" alt="Select all shown" />
 
-![Single entry selected](../png/11_select_one.png)
+<img src="../png/11_select_one.png" width="500" alt="Single entry selected" />
 
 The output folder may point anywhere except the volume being scanned — when both are on the same drive letter, an amber warning appears above the table (see §2). Pointing it at another volume removes the warning:
 
-![Output folder on another volume](../png/12_output_other.png)
+<img src="../png/12_output_other.png" width="500" alt="Output folder on another volume" />
 
 > Recovery and preview always read from the **volume path recorded at scan (or `.scn` load) time**, never a subsequently edited text box.
 
@@ -242,7 +242,7 @@ Whenever one or more recovered files encounter unreadable chunks, the **Files wi
 
 ### 5.2 Carving / Fragment Salvage Tab
 
-![Carving / Fragment Salvage tab](../png/02_carve.png)
+<img src="../png/02_carve.png" width="500" alt="Carving / Fragment Salvage tab" />
 
 #### Carving (Known File Types)
 
@@ -302,7 +302,7 @@ Saved files are written to the **Output folder** as `salvage_p<pass>_<offset>.bi
 
 ### 5.3 Disk Tools Tab
 
-![Disk Tools tab](../png/03_disk.png)
+<img src="../png/03_disk.png" width="500" alt="Disk Tools tab" />
 
 #### Image Creation (Resumable Multi-Pass & Sector Map)
 
@@ -330,7 +330,7 @@ Creates a byte-for-byte image (`.img` / `.dd` / `.bin`) of the active target.
   - RAID 5 reconstructs a single `MISSING` member via **XOR parity rebuild**.
 - **Use RAID as target**: sets the generated `raid://...` URI as the active target.
 
-![Software RAID Builder expanded](../png/15_raid.png)
+<img src="../png/15_raid.png" width="500" alt="Software RAID Builder expanded" />
 
 #### BitLocker Unlock (Collapsible)
 
@@ -338,7 +338,7 @@ Creates a byte-for-byte image (`.img` / `.dd` / `.bin`) of the active target.
 - **Recovery key (48 digits)**: 8 groups of 6 digits (hyphens optional). Validated for length and divisibility by 11 per group.
 - **Unlock & use as target**: sets `bitlocker://<path>?key=<48-digits>`. Pure-Rust decryption handles SHA-256 stretching (1,048,576 rounds), AES-CCM VMK/FVEK unwrapping, and AES-XTS / AES-CBC sector decryption.
 
-![BitLocker Unlock expanded](../png/16_bitlocker.png)
+<img src="../png/16_bitlocker.png" width="500" alt="BitLocker Unlock expanded" />
 
 #### Lost-Partition Scan
 
@@ -350,7 +350,7 @@ Creates a byte-for-byte image (`.img` / `.dd` / `.bin`) of the active target.
 
 ### 5.4 Settings Tab
 
-![Settings tab](../png/04_settings.png)
+<img src="../png/04_settings.png" width="500" alt="Settings tab" />
 
 - **Language**: live 6-language selector.
 - **Output folder**: default recovery destination.
@@ -368,7 +368,7 @@ Creates a byte-for-byte image (`.img` / `.dd` / `.bin`) of the active target.
 
 The lower half of the tab holds the custom file type loader, the elevation button, and version / license info:
 
-![Settings lower half](../png/17_settings_end.png)
+<img src="../png/17_settings_end.png" width="500" alt="Settings lower half" />
 
 Every change on this tab is written to `settings.txt` immediately.
 
