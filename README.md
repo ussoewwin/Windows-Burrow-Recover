@@ -51,7 +51,25 @@
 
 Custom title bar with mascot icon, pill navigation, target volume selector, scan controls, virtualized deleted-entry table, output folder row and live log.
 
-<img src="png/01_mft.png" width="620" alt="MFT Recovery tab" />
+<img src="png/01_mft.png" width="620" alt="File Recovery tab" />
+
+### Carving / Fragment Salvage tab
+
+Signature carving with per-hit selection, plus live fragment salvage that races TRIM erasure.
+
+<img src="png/02_carve.png" width="620" alt="Carving / Fragment Salvage tab" />
+
+### Disk Tools tab
+
+Image creation, software RAID, BitLocker unlock and lost-partition scan.
+
+<img src="png/03_disk.png" width="620" alt="Disk Tools tab" />
+
+### Settings tab
+
+Language, output folder, recovery policy, Known File Types and the administrator state.
+
+<img src="png/04_settings.png" width="620" alt="Settings tab" />
 
 ---
 

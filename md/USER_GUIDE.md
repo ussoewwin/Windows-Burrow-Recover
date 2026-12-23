@@ -63,6 +63,8 @@ The application uses a custom frameless window styled in Obsidian Charcoal + Eme
 
 **Six-language runtime switching**: Switch between `日本語`, `English`, `简体中文`, `繁體中文`, `Français`, and `Español` in **Settings**. All UI labels, tree items, engine error messages, and logs update immediately.
 
+![File Recovery tab](png/01_mft.png)
+
 ---
 
 ## 3. Supported Target Sources & Path / URI Syntax
@@ -196,6 +198,8 @@ Whenever one or more recovered files encounter unreadable chunks, the **Files wi
 
 ### 5.2 Carving / Fragment Salvage Tab
 
+![Carving / Fragment Salvage tab](png/02_carve.png)
+
 #### Carving (Known File Types)
 
 Recovers files directly from raw signatures and structure parsers even when filesystem metadata is destroyed.
@@ -252,6 +256,8 @@ Saved files are named `salvage_p<pass>_<offset>.bin`.
 
 ### 5.3 Disk Tools Tab
 
+![Disk Tools tab](png/03_disk.png)
+
 #### Image Creation (Resumable Multi-Pass & Sector Map)
 
 Creates a byte-for-byte image (`.img` / `.dd` / `.bin`) of the active target.
@@ -287,6 +293,8 @@ Scans any disk, volume, or image for MBR, EBR (logical partitions), GPT, and boo
 ---
 
 ### 5.4 Settings Tab
+
+![Settings tab](png/04_settings.png)
 
 - **Language**: live 6-language selector.
 - **Output folder**: default recovery destination.
