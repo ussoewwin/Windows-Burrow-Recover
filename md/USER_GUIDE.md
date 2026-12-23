@@ -66,7 +66,11 @@ The application uses a custom frameless window styled in Obsidian Charcoal + Eme
 
 **Six-language runtime switching**: Switch between `日本語`, `English`, `简体中文`, `繁體中文`, `Français`, and `Español` in **Settings**. All UI labels, tree items, engine error messages, and logs update immediately, and the choice is saved to `settings.txt`.
 
-![File Recovery tab](png/01_mft.png)
+![Japanese UI](../png/18_ja_ui.png)
+
+All screenshots in this guide were rendered at native 2× resolution (2480 × 1640). List contents show **example data from a demo scan** so that every panel appears in its populated state; on a real volume the same panels are filled with your scan results.
+
+![File Recovery tab](../png/01_mft.png)
 
 ---
 
@@ -142,6 +146,12 @@ The **Filter** box matches both file name and full path (case-insensitive); the 
   - `*.docx;*.xlsx;*.pdf`
   - `DSC_????.jpg`
 
+The category pills in the tree pane (**All** / **Deleted** / **Existing**) narrow the list to that class; the counter in the toolbar (`Showing N / M`) always reflects the combined result.
+
+![Deleted filter active](../png/06_filter_deleted.png)
+
+![Existing filter with no matches](../png/07_filter_existing.png)
+
 #### 3. Hierarchy Tree Pane & Bulk Check/Uncheck
 
 Displayed to the left of the table after a scan:
@@ -152,9 +162,15 @@ Displayed to the left of the table after a scan:
 
 Tree filtering and the top text filter combine with logical AND.
 
+![Extra Found Files expanded](../png/13_tree_extra.png)
+
+![Folder filter active](../png/14_folder_filter.png)
+
 #### 4. Table Columns & Cluster States
 
 Click any header to toggle ascending/descending sort (Name, Path, Size, Modified, Record #).
+
+![Sorted by name ascending](../png/08_sort_name.png)
 
 | Cluster State | Meaning |
 | --- | --- |
@@ -176,6 +192,10 @@ Click a row's **Name** to inspect it on the right:
 - Name, full path, **Alternate stream** (if ADS), **Link target** (if symlink/junction), type, size, allocated size, record # / sequence, parent record, namespace, created/modified/accessed timestamps.
 - Data summary (resident bytes, raw range, or run count), cluster state, flags (Compressed / Encrypted), and the first 12 data runs (LCN + cluster count, or `sparse`).
 
+![Details of a deleted file](../png/09_detail_deleted.png)
+
+![Details of a resident file](../png/10_detail_resident.png)
+
 #### 6. Recovery Lists (`.txt`) & Scan Persistence (`.scn`)
 
 | Controls | Format | Purpose |
@@ -190,6 +210,16 @@ Both use a standard Windows file dialog (`scan.scn` / `recovery_list.txt` are th
 1. Tick entries in the table (or in the tree) and set **Output folder** (the folder is created automatically if it does not exist).
 2. Click **Recover selected (N)**. The button is enabled only when N > 0 and no other job is running.
 3. A progress bar and **Stop recovery** button remain visible throughout recovery; **Stop** cancels the remaining files.
+
+**Select all shown** checks every row that passes the current filters; individual checkboxes in the first column add or remove single entries, and **Clear selection** unchecks everything.
+
+![Select all shown](../png/05_select_all.png)
+
+![Single entry selected](../png/11_select_one.png)
+
+The output folder may point anywhere except the volume being scanned — when both are on the same drive letter, an amber warning appears above the table (see §2). Pointing it at another volume removes the warning:
+
+![Output folder on another volume](../png/12_output_other.png)
 
 > Recovery and preview always read from the **volume path recorded at scan (or `.scn` load) time**, never a subsequently edited text box.
 
@@ -212,7 +242,7 @@ Whenever one or more recovered files encounter unreadable chunks, the **Files wi
 
 ### 5.2 Carving / Fragment Salvage Tab
 
-![Carving / Fragment Salvage tab](png/02_carve.png)
+![Carving / Fragment Salvage tab](../png/02_carve.png)
 
 #### Carving (Known File Types)
 
@@ -272,7 +302,7 @@ Saved files are written to the **Output folder** as `salvage_p<pass>_<offset>.bi
 
 ### 5.3 Disk Tools Tab
 
-![Disk Tools tab](png/03_disk.png)
+![Disk Tools tab](../png/03_disk.png)
 
 #### Image Creation (Resumable Multi-Pass & Sector Map)
 
@@ -300,11 +330,15 @@ Creates a byte-for-byte image (`.img` / `.dd` / `.bin`) of the active target.
   - RAID 5 reconstructs a single `MISSING` member via **XOR parity rebuild**.
 - **Use RAID as target**: sets the generated `raid://...` URI as the active target.
 
+![Software RAID Builder expanded](../png/15_raid.png)
+
 #### BitLocker Unlock (Collapsible)
 
 - **Target**: encrypted volume or image path (defaults to current target path).
 - **Recovery key (48 digits)**: 8 groups of 6 digits (hyphens optional). Validated for length and divisibility by 11 per group.
 - **Unlock & use as target**: sets `bitlocker://<path>?key=<48-digits>`. Pure-Rust decryption handles SHA-256 stretching (1,048,576 rounds), AES-CCM VMK/FVEK unwrapping, and AES-XTS / AES-CBC sector decryption.
+
+![BitLocker Unlock expanded](../png/16_bitlocker.png)
 
 #### Lost-Partition Scan
 
@@ -316,7 +350,7 @@ Creates a byte-for-byte image (`.img` / `.dd` / `.bin`) of the active target.
 
 ### 5.4 Settings Tab
 
-![Settings tab](png/04_settings.png)
+![Settings tab](../png/04_settings.png)
 
 - **Language**: live 6-language selector.
 - **Output folder**: default recovery destination.
@@ -331,6 +365,10 @@ Creates a byte-for-byte image (`.img` / `.dd` / `.bin`) of the active target.
 - **Built-in Known File Types (ON / OFF)**: 24-format checkbox grid with **Enable all** / **Disable all**.
 - **Custom file types (`filetypes.txt`)**: displays loaded count and path, plus **Reload filetypes.txt** (also loads `filetypes.xml` if present alongside the exe).
 - **System info**: elevation status (with elevate button if not admin), version, license.
+
+The lower half of the tab holds the custom file type loader, the elevation button, and version / license info:
+
+![Settings lower half](../png/17_settings_end.png)
 
 Every change on this tab is written to `settings.txt` immediately.
 

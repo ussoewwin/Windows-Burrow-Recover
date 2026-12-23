@@ -2694,19 +2694,26 @@ impl App {
         let show_detail = self.detail.map(|i| i < self.entries.len()).unwrap_or(false);
         let avail_w = ui.available_width().max(320.0);
         let avail_h = ui.available_height();
+        // Panes plus gaps must never exceed the available width: the table is
+        // what absorbs the remainder, so detail is capped at a share of it.
         let tree_w = if self.entries.is_empty() {
             0.0
         } else {
             210.0_f32.min((avail_w * 0.22).max(165.0))
         };
         let detail_w = if show_detail {
-            320.0_f32.min((avail_w * 0.34).max(240.0))
+            let rest = (avail_w - tree_w - 8.0 - 260.0).max(0.0);
+            320.0_f32.min((avail_w * 0.34).max(240.0)).min(rest)
         } else {
             0.0
         };
         let gap = if tree_w > 0.0 { 8.0 } else { 0.0 } + if detail_w > 0.0 { 8.0 } else { 0.0 };
         let table_w = (avail_w - tree_w - detail_w - gap).max(260.0);
+        // The three panes never exceed the available width: a window narrower
+        // than their minimum shrinks the table instead of painting past the edge.
+        ui.set_max_width(avail_w);
         ui.horizontal_top(|ui| {
+            ui.set_max_width(avail_w);
             if tree_w > 0.0 {
                 ui.allocate_ui_with_layout(
                     egui::vec2(tree_w, avail_h),
@@ -2805,8 +2812,14 @@ impl App {
                                         check_req = Some((tf_f.clone(), false));
                                     }
                                     let label = format!("{} ({})", clip_str(dir, 18), cnt);
+                                    // Truncate to the pane width: overflowing rows widen
+                                    // the group frame and push the table/detail panes right.
                                     if ui
-                                        .selectable_label(self.tree_filter == tf_f, label)
+                                        .add(
+                                            egui::Button::selectable(self.tree_filter == tf_f, label)
+                                                .truncate()
+                                                .wrap_mode(egui::TextWrapMode::Truncate),
+                                        )
                                         .on_hover_text(dir.as_str())
                                         .clicked()
                                     {
@@ -2829,7 +2842,14 @@ impl App {
                                         check_req = Some((tf_e.clone(), false));
                                     }
                                     let label = format!(".{} ({})", ext, cnt);
-                                    if ui.selectable_label(self.tree_filter == tf_e, label).clicked() {
+                                    if ui
+                                        .add(
+                                            egui::Button::selectable(self.tree_filter == tf_e, label)
+                                                .truncate()
+                                                .wrap_mode(egui::TextWrapMode::Truncate),
+                                        )
+                                        .clicked()
+                                    {
                                         new_filter = Some(tf_e);
                                     }
                                 });
@@ -2854,12 +2874,10 @@ impl App {
         // the natural widths, Name and Path shrink first, and each cell is
         // clipped to its column, so nothing is drawn outside the table.
         let fixed = COL_CHECK + COL_SIZE + COL_DATE + COL_STATE + COL_REC + 6.0 * 4.0;
-        let flex = (avail_w - fixed).max(COL_NAME + COL_PATH);
-        let scale = if avail_w - fixed >= COL_NAME + COL_PATH {
-            1.0
-        } else {
-            flex / (COL_NAME + COL_PATH)
-        };
+        // Scale Name/Path to the allotted width: a table wider than its pane
+        // pushes the details pane past the window edge. Never wider than the
+        // natural columns, never narrower than 80 px.
+        let scale = ((avail_w - fixed) / (COL_NAME + COL_PATH)).clamp(0.0, 1.0);
         let col_name = (COL_NAME * scale).max(80.0);
         let col_path = (COL_PATH * scale).max(80.0);
         let table_w = COL_CHECK + col_name + col_path + COL_SIZE + COL_DATE + COL_STATE + COL_REC
@@ -2880,6 +2898,8 @@ impl App {
     }
 
     fn mft_header(&mut self, ui: &mut egui::Ui, col_name: f32, col_path: f32) {
+        // Header cells sit in one horizontal row, exactly like the table rows.
+        ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         ui.allocate_ui_with_layout(
             egui::vec2(COL_CHECK, 18.0),
@@ -2902,6 +2922,7 @@ impl App {
             },
         );
         self.header_cell(ui, "ColRecord", SortKey::Record, COL_REC);
+        });
     }
 
     fn header_cell(&mut self, ui: &mut egui::Ui, key: &'static str, sort: SortKey, width: f32) {
@@ -3073,13 +3094,20 @@ impl App {
             self.open_preview(ui.ctx());
         }
         ui.add_space(4.0);
+        // Cap the value column to the pane width: a grid column wider than
+        // the pane paints past the window edge, so long values must wrap
+        // inside the space left of the key column.
+        let value_w = (ui.available_width() - 116.0).max(40.0);
         egui::Grid::new("detail_grid")
             .num_columns(2)
             .spacing([10.0, 4.0])
             .show(ui, |ui| {
                 let row = |ui: &mut egui::Ui, k: &str, v: String| {
                     ui.label(RichText::new(k).color(C_TEXT2));
-                    ui.label(RichText::new(v).color(C_TEXT));
+                    ui.add_sized(
+                        [value_w, 18.0],
+                        egui::Label::new(RichText::new(v).color(C_TEXT)).wrap(),
+                    );
                     ui.end_row();
                 };
                 row(ui, t(lang, "DetailName"), e.name.clone());
